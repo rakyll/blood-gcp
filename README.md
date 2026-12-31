@@ -430,8 +430,4 @@ tools/generate.sh                  # regenerates internal/googleapis
 
 ## License
 
-[Apache 2.0](LICENSE). `internal/googleapis` is generated from Google's API definitions, and
-`bigtable/testdata` and `spanner/testdata` come from Google's client libraries; all are Google's,
-under the same license. `logo.svg` is based on
-[Blood's logo](https://github.com/anomalyco/blood/blob/dev/docs/assets/blood.svg), copyright 2026
-Anomaly, under the [MIT license](https://github.com/anomalyco/blood/blob/dev/LICENSE).
+[Apache 2.0](LICENSE)
