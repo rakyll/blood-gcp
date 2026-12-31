@@ -430,4 +430,4 @@ tools/generate.sh                  # regenerates internal/googleapis
 
 ## License
 
-[Apache 2.0](LICENSE)
+[Apache 2.0](LICENSE). The logo is based on [Blood's logo](https://github.com/anomalyco/blood/blob/dev/docs/assets/blood.svg).
