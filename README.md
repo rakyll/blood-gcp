@@ -6,7 +6,7 @@
 
 Google Cloud libraries for [Blood](https://github.com/anomalyco/blood).
 
-[Packages](#packages) · [Get started](#development) · [Auth](#auth) · [Examples](examples) · [Contributing](CONTRIBUTING.md)
+[Packages](#packages) · [Get started](#development) · [Auth](#auth) · [Examples](examples) · [Development](#development) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
