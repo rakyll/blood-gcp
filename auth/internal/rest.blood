@@ -179,3 +179,21 @@ pub fn check_name(name: str, kind: str) fails { grpc.Status } {
     for ch in ["/", "?", "#", "%", "\\", " ", "\"", "\r", "\n"] { if name.contains(ch) { bad = true } }
     if bad { fail grpc.Status.invalid_argument("\"$name\" is not a $kind name") }
 }
+
+/// `kind/name/kind/name`, once every name is checked.
+pub fn path(parts: [(str, str)]) -> str fails { grpc.Status } {
+    let out: str = ""
+    for p in parts {
+        check_name(p.1, p.0)?
+        if out.len() > 0 { out.push("/") }
+        out.push(p.0)
+        out.push("/")
+        out.push(p.1)
+    }
+    out
+}
+
+test "paths" {
+    assert path([("projects", "p"), ("topics", "t")])? == "projects/p/topics/t"
+    for bad in ["", "a/b", "..", "a b"] { assert (try path([("projects", bad.clone())])) is .Err(err) && err.code is .InvalidArgument }
+}

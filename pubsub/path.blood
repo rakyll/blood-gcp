@@ -1,0 +1,16 @@
+/// Full names of things, for those in another project.
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace pubsub
+
+/// A topic.
+pub fn topic_path(project: str, topic: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("topics", topic.clone())])? }
+
+/// A subscription.
+pub fn subscription_path(project: str, subscription: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("subscriptions", subscription.clone())])? }
+
+test "paths" {
+    assert topic_path("p", "t")? == "projects/p/topics/t" && subscription_path("p", "s")? == "projects/p/subscriptions/s"
+    assert (try topic_path("p", "")) is .Err(err) && err.code is .InvalidArgument
+}

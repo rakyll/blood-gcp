@@ -41,7 +41,7 @@ pub struct Subscriber {
     priv subscription: str,
 }
 
-/// `subscription` is a name such as `my-sub`, or `projects/P/subscriptions/S` for one in another
+/// `subscription` is a name such as `my-sub`, or what [[subscription_path]] makes, for one in another
 /// project. Whether it exists shows on first use.
 pub fn Client.subscriber(c: Client, subscription: str) -> Subscriber from { c } {
     Subscriber { client: c, subscription: subscription.clone() }

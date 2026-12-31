@@ -116,7 +116,7 @@ pub struct MaintenanceWindow {
 pub enum ImportSource {
     /// The full name of a [[Backup]].
     Backup(str),
-    /// Files in Cloud Storage, such as `gs://my-bucket/file.rdb`, in the instance's region.
+    /// Files in Cloud Storage, such as `gs://my-bucket/file.rdb` (see [[storage_uri]]), in the instance's region.
     Gcs(Vec<str>),
 }
 

@@ -1,0 +1,16 @@
+/// Full names of things, which [[DatabaseAdminClient]] takes.
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace spanner
+
+/// An instance.
+pub fn instance_path(project: str, instance: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("instances", instance.clone())])? }
+
+/// A database.
+pub fn database_path(project: str, instance: str, database: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("instances", instance.clone()), ("databases", database.clone())])? }
+
+test "paths" {
+    assert instance_path("p", "i")? == "projects/p/instances/i" && database_path("p", "i", "d")? == "projects/p/instances/i/databases/d"
+    assert (try database_path("p", "a/b", "d")) is .Err(err) && err.code is .InvalidArgument
+}

@@ -1,5 +1,6 @@
 /// Creating, changing and deleting topics and subscriptions. Names are short, such as
-/// `my-topic`, or full, such as `projects/P/topics/T` for one in another project.
+/// `my-topic`, or full, as [[topic_path]] and
+/// [[subscription_path]] make, for one in another project.
 namespace pubsub
 
 /// Settings for [[Client.create_topic]].

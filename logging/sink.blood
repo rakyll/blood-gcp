@@ -6,7 +6,8 @@ namespace logging
 pub struct Sink {
     /// Letters, digits and `_ - .`, up to 100.
     pub name: str,
-    /// One of
+    /// Made by [[storage_destination]], [[bigquery_destination]], [[pubsub_destination]] or
+    /// [[log_bucket_destination]]. One of
     /// `storage.googleapis.com/BUCKET`,
     /// `bigquery.googleapis.com/projects/P/datasets/D`,
     /// `pubsub.googleapis.com/projects/P/topics/T` and

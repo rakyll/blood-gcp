@@ -1,0 +1,41 @@
+/// Full names of things, for the fields that take one.
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace compute
+
+/// The newest image of a family that is not deprecated, such as `debian-12` of the project
+/// `debian-cloud`. `location` is `global`, or a zone, for the newest that has already reached it.
+pub fn image_family_path(project: str, location: str, family: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(location, "location")?
+    if location != "global" { return auth.internal.path([("projects", project.clone()), ("zones", location.clone()), ("imageFamilyViews", family.clone())])? }
+    "${auth.internal.path([("projects", project.clone())])?}/global/images/${auth.internal.path([("family", family.clone())])?}"
+}
+
+/// One image. `location` is `global`, where Google keeps all of them.
+pub fn image_path(project: str, location: str, image: str) -> str fails { grpc.Status } {
+    if location != "global" { fail invalid("images are in global, not in \"$location\"") }
+    "${auth.internal.path([("projects", project.clone())])?}/global/${auth.internal.path([("images", image.clone())])?}"
+}
+
+/// A snapshot.
+pub fn snapshot_path(project: str, snapshot: str) -> str fails { grpc.Status } { "${auth.internal.path([("projects", project.clone())])?}/global/${auth.internal.path([("snapshots", snapshot.clone())])?}" }
+
+/// A disk.
+pub fn disk_path(project: str, zone: str, disk: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("zones", zone.clone()), ("disks", disk.clone())])? }
+
+/// A network.
+pub fn network_path(project: str, network: str) -> str fails { grpc.Status } { "${auth.internal.path([("projects", project.clone())])?}/global/${auth.internal.path([("networks", network.clone())])?}" }
+
+/// A subnetwork. `location` is its region, such as `europe-west1`.
+pub fn subnetwork_path(project: str, location: str, subnetwork: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("regions", location.clone()), ("subnetworks", subnetwork.clone())])? }
+
+test "paths" {
+    assert image_family_path("debian-cloud", "global", "debian-12")? == "projects/debian-cloud/global/images/family/debian-12"
+    assert image_family_path("debian-cloud", "europe-west1-b", "debian-12")? == "projects/debian-cloud/zones/europe-west1-b/imageFamilyViews/debian-12"
+    assert image_path("p", "global", "i")? == "projects/p/global/images/i" && snapshot_path("p", "s")? == "projects/p/global/snapshots/s"
+    assert disk_path("p", "z", "d")? == "projects/p/zones/z/disks/d" && network_path("p", "n")? == "projects/p/global/networks/n" && subnetwork_path("p", "r", "s")? == "projects/p/regions/r/subnetworks/s"
+    assert (try image_path("p", "europe-west1", "i")) is .Err(err) && err.code is .InvalidArgument
+    assert (try image_family_path("p", "", "i")) is .Err(err) && err.code is .InvalidArgument
+    assert (try image_family_path("p", "global", "a/b")) is .Err(err) && err.code is .InvalidArgument
+}

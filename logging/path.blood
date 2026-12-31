@@ -1,0 +1,29 @@
+/// Full names of things, for filters and fields that take one. See also [[log_path]].
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace logging
+
+/// A trace, for the `trace` of an entry.
+pub fn trace_path(project: str, trace_id: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("traces", trace_id.clone())])? }
+
+/// A bucket in Cloud Storage, for the `destination` of a sink, like the next three.
+pub fn storage_destination(bucket: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(bucket, "bucket")?
+    "storage.googleapis.com/$bucket"
+}
+
+/// A dataset in BigQuery.
+pub fn bigquery_destination(project: str, dataset: str) -> str fails { grpc.Status } { "bigquery.googleapis.com/${auth.internal.path([("projects", project.clone()), ("datasets", dataset.clone())])?}" }
+
+/// A topic in Pub/Sub.
+pub fn pubsub_destination(project: str, topic: str) -> str fails { grpc.Status } { "pubsub.googleapis.com/${auth.internal.path([("projects", project.clone()), ("topics", topic.clone())])?}" }
+
+/// A log bucket, such as `_Default` in the location `global`.
+pub fn log_bucket_destination(project: str, location: str, bucket: str) -> str fails { grpc.Status } { "logging.googleapis.com/${auth.internal.path([("projects", project.clone()), ("locations", location.clone()), ("buckets", bucket.clone())])?}" }
+
+test "paths" {
+    assert trace_path("p", "1")? == "projects/p/traces/1" && storage_destination("b")? == "storage.googleapis.com/b" && bigquery_destination("p", "d")? == "bigquery.googleapis.com/projects/p/datasets/d"
+    assert pubsub_destination("p", "t")? == "pubsub.googleapis.com/projects/p/topics/t" && log_bucket_destination("p", "global", "_Default")? == "logging.googleapis.com/projects/p/locations/global/buckets/_Default"
+    assert (try storage_destination("a/b")) is .Err(err) && err.code is .InvalidArgument
+}

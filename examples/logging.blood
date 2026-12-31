@@ -23,7 +23,7 @@ pub fn main() -> u8 {
 
             std.sys.Stdio.eprintln("written; Google needs a moment before they can be read")
             std.sys.Clock.sleep(std.time.seconds(10))
-            let found = client.entries("logName=\"projects/$project/logs/blood-example\"")
+            let found = client.entries("logName=\"${logging.log_path(project, "blood-example")?}\"")
             while found.next()? is .Some(e) { std.sys.Stdio.eprintln("${e.severity}: ${e.payload}") }
             client.delete_log("blood-example")?
             0

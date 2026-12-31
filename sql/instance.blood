@@ -66,7 +66,7 @@ pub struct Instance {
     /// connectors get through.
     pub public_ip: bool = true,
     pub authorized_networks: Vec<AuthorizedNetwork> = [],
-    /// A network to give it a private address in, such as `projects/P/global/networks/default`. The
+    /// A network to give it a private address in; see [[network_path]]. The
     /// network needs private services access. It cannot be taken away later.
     pub private_network: str = "",
     pub ssl_mode: SslMode = .Unspecified,
@@ -174,7 +174,7 @@ pub struct InstanceList {
 /// What to export, and where to. See [[Instances.export_data]].
 @derive(std.Eq, std.Show)
 pub struct ExportContext {
-    /// Such as `gs://my-bucket/dump.sql.gz`. It is compressed if this ends in `.gz`.
+    /// See [[storage_uri]]. Such as `gs://my-bucket/dump.sql.gz`. It is compressed if this ends in `.gz`.
     pub uri: str,
     /// If empty, for MySQL, all. PostgreSQL needs exactly one.
     pub databases: Vec<str> = [],
@@ -191,7 +191,7 @@ pub struct ExportContext {
 /// What to import. See [[Instances.import_data]].
 @derive(std.Eq, std.Show)
 pub struct ImportContext {
-    /// Such as `gs://my-bucket/dump.sql.gz`.
+    /// See [[storage_uri]]. Such as `gs://my-bucket/dump.sql.gz`.
     pub uri: str,
     /// Where to. May be empty if the file itself says so.
     pub database: str = "",

@@ -20,10 +20,10 @@ test "a machine comes back as it was asked for" {
         let want = compute.Instance {
             name: "full", machine_type: "n1-standard-1", description: "a \"test\"", labels: [("a", "1"), ("b", "2")], metadata: [("k", "v\n"), ("startup-script", "#!/bin/sh")], tags: ["web", "db"],
             disks: [
-                compute.AttachedDisk { boot: true, auto_delete: true, initialize: .Some(compute.NewDisk { source_image: DEBIAN, size_gb: 20, type: "pd-ssd", name: "full-boot", labels: [("l", "x")] }) },
+                compute.AttachedDisk { boot: true, auto_delete: true, initialize: .Some(compute.NewDisk { source_image: compute.image_family_path("debian-cloud", "global", "debian-12")?, size_gb: 20, type: "pd-ssd", name: "full-boot", labels: [("l", "x")] }) },
                 compute.AttachedDisk { scratch: true, auto_delete: true, device_name: "fast", initialize: .Some(compute.NewDisk { type: "local-ssd" }) },
             ],
-            network_interfaces: [compute.NetworkInterface { subnetwork: "regions/europe-west1/subnetworks/default", network_ip: "10.132.0.9", access_configs: [compute.AccessConfig { nat_ip: "203.0.113.50" }] }],
+            network_interfaces: [compute.NetworkInterface { subnetwork: compute.subnetwork_path("p", "europe-west1", "default")?, network_ip: "10.132.0.9", access_configs: [compute.AccessConfig { nat_ip: "203.0.113.50" }] }],
             service_accounts: [compute.ServiceAccount { email: "default" }], accelerators: [compute.Accelerator { type: "nvidia-tesla-t4", count: 2 }],
             scheduling: compute.Scheduling { spot: true, delete_on_termination: true, terminate_on_maintenance: true, max_run_duration: .Some(std.time.seconds(3_600)) },
             can_ip_forward: true, hostname: "full.example.com", min_cpu_platform: "Intel Skylake",

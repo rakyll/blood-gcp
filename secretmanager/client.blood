@@ -60,8 +60,8 @@ pub fn Payload.text(p: Payload) -> str fails { grpc.Status } {
     try { std.text.from_utf8(p.data.clone())? } catch { _ => fail grpc.Status.failed_precondition("${p.name} is not text") }
 }
 
-/// Reads a secret. `version` looks like `projects/P/secrets/S/versions/3`, where the number may
-/// also be `latest` or an alias. Its checksum is verified.
+/// Reads a secret. `version` is what [[secret_version_path]] makes, such as
+/// `projects/P/secrets/S/versions/3`, where the number may also be `latest` or an alias. Its checksum is verified.
 pub fn Client.access_secret_version(c: Client, version: str) -> Payload
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
     fails { grpc.Status } {
@@ -76,7 +76,7 @@ pub fn Client.access_secret_version(c: Client, version: str) -> Payload
     Payload { name: reply.name.clone(), data: payload.data.clone() }
 }
 
-/// Stores `data` as a new version of `secret`, such as `projects/P/secrets/S`, and enables it.
+/// Stores `data` as a new version of `secret`, which [[secret_path]] names, and enables it.
 /// At most 64 KiB. After an `.Unavailable` error it may or may not have been stored.
 pub fn Client.add_secret_version(c: Client, secret: str, data: [u8]) -> SecretVersion
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }

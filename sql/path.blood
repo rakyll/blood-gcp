@@ -1,0 +1,21 @@
+/// Full names of things, for the fields that take one.
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace sql
+
+/// A network.
+pub fn network_path(project: str, network: str) -> str fails { grpc.Status } { "${auth.internal.path([("projects", project.clone())])?}/global/${auth.internal.path([("networks", network.clone())])?}" }
+
+/// A file in Cloud Storage, such as `gs://my-bucket/dump.sql.gz`.
+pub fn storage_uri(bucket: str, object: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(bucket, "bucket")?
+    if object.len() == 0 { fail invalid("the object needs a name") }
+    "gs://$bucket/$object"
+}
+
+test "paths" {
+    assert network_path("p", "default")? == "projects/p/global/networks/default" && storage_uri("b", "a/x.sql")? == "gs://b/a/x.sql"
+    assert (try storage_uri("a/b", "x")) is .Err(err) && err.code is .InvalidArgument
+    assert (try storage_uri("b", "")) is .Err(err) && err.code is .InvalidArgument
+}

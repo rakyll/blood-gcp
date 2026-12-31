@@ -42,7 +42,7 @@ pub struct Entry {
     pub http_request: Option<HttpRequest> = .None,
     /// The long-running operation the entry is part of.
     pub operation: Option<Operation> = .None,
-    /// Such as `projects/my-project/traces/06796866738c859f2f19b7cfb3214824`.
+    /// Made by [[trace_path]], such as `projects/my-project/traces/06796866738c859f2f19b7cfb3214824`.
     pub trace: str = "",
     pub span_id: str = "",
     pub trace_sampled: bool = false,

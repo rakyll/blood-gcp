@@ -30,6 +30,9 @@ Google Cloud libraries for [Blood](https://github.com/anomalyco/blood).
 | [`secretmanager`](secretmanager) | [Secret Manager](#secret-manager) | Secrets and their versions |
 | [`auth`](auth) | [Auth](#auth) | Application default credentials and other auth mechanisms |
 
+Some calls take the full name of a resource. The packages have functions that make those, such as
+`compute.image_family_path("debian-cloud", "global", "debian-12")`.
+
 ## Bigtable
 
 ```blood
@@ -185,7 +188,7 @@ let client = compute.Client.new("my-project")?
 defer compute.Client.close(move client)
 let vms = client.instances("europe-west1-b")
 
-let debian = "projects/debian-cloud/global/images/family/debian-12"
+let debian = compute.image_family_path("debian-cloud", "global", "debian-12")?
 vms.insert(compute.Instance { name: "my-vm", machine_type: "e2-micro", disks: [compute.boot_disk(debian)] })?.wait()?
 
 for vm in vms.list("status=RUNNING")? { std.sys.Stdio.eprintln("${vm.name} ${vm.machine_type}") }
@@ -316,7 +319,7 @@ logger.log(logging.text_entry(.Info, "starting"))
 logger.log(logging.json_entry(.Error, "{\"order\": 7, \"problem\": \"out of tea\"}"))
 client.flush()?
 
-let found = client.entries("severity>=ERROR AND logName=\"projects/my-project/logs/my-log\"")
+let found = client.entries("severity>=ERROR AND logName=\"${logging.log_path("my-project", "my-log")?}\"")
 while found.next()? is .Some(e) { std.sys.Stdio.eprintln("${e.severity}: ${e.payload}") }
 ```
 
@@ -357,10 +360,10 @@ temporary error.
 let client = secretmanager.Client.new()?
 defer secretmanager.Client.close(move client)
 
-let secret = client.create_secret("projects/my-project", "db-password")?
+let secret = client.create_secret(secretmanager.project_path("my-project")?, "db-password")?
 client.add_secret_version(secret.name, b"hunter2")?
 
-let payload = client.access_secret_version("projects/my-project/secrets/db-password/versions/latest")?
+let payload = client.access_secret_version(secretmanager.secret_version_path("my-project", "db-password")?)?
 let password = payload.text()? // or payload.data for bytes
 ```
 

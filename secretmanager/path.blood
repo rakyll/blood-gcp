@@ -1,0 +1,31 @@
+/// Full names of things, which every call here takes.
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace secretmanager
+
+/// A project, or with `location`, one region of it, for regional secrets.
+pub fn project_path(project: str, location: str = "") -> str fails { grpc.Status } {
+    if location.len() == 0 { return auth.internal.path([("projects", project.clone())])? }
+    auth.internal.path([("projects", project.clone()), ("locations", location.clone())])?
+}
+
+/// A secret. Only regional ones have a `location`.
+pub fn secret_path(project: str, secret: str, location: str = "") -> str fails { grpc.Status } {
+    "${project_path(project, location)?}/${auth.internal.path([("secrets", secret.clone())])?}"
+}
+
+/// A version of a secret. `version` is a number, an alias, or `latest`.
+pub fn secret_version_path(project: str, secret: str, version: str = "latest", location: str = "") -> str fails { grpc.Status } {
+    "${secret_path(project, secret, location)?}/${auth.internal.path([("versions", version.clone())])?}"
+}
+
+/// A Pub/Sub topic, for the `topics` of a secret.
+pub fn topic_path(project: str, topic: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("topics", topic.clone())])? }
+
+test "paths" {
+    assert project_path("p")? == "projects/p" && project_path("p", "l")? == "projects/p/locations/l" && topic_path("p", "t")? == "projects/p/topics/t"
+    assert secret_path("p", "s")? == "projects/p/secrets/s" && secret_path("p", "s", "l")? == "projects/p/locations/l/secrets/s"
+    assert secret_version_path("p", "s")? == "projects/p/secrets/s/versions/latest" && secret_version_path("p", "s", "3", "l")? == "projects/p/locations/l/secrets/s/versions/3"
+    assert (try secret_version_path("p", "s", "")) is .Err(err) && err.code is .InvalidArgument
+}

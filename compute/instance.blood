@@ -86,7 +86,7 @@ pub struct AttachedDisk {
 /// A disk to create together with a machine.
 @derive(std.Eq, std.Show)
 pub struct NewDisk {
-    /// Such as `projects/debian-cloud/global/images/family/debian-12`, for the newest of a family.
+    /// See [[image_family_path]] and [[image_path]].
     pub source_image: str = "",
     /// A snapshot's name, instead of an image.
     pub source_snapshot: str = "",
@@ -99,7 +99,7 @@ pub struct NewDisk {
     pub labels: Vec<(str, str)> = [],
 }
 
-/// A new boot disk from `image`, deleted together with the machine. `size_gb` can be more than the
+/// A new boot disk from `image`, which [[image_family_path]] or [[image_path]] names, deleted together with the machine. `size_gb` can be more than the
 /// image needs.
 pub fn boot_disk(image: str, size_gb: i64 = 0) -> AttachedDisk {
     AttachedDisk { boot: true, auto_delete: true, initialize: .Some(NewDisk { source_image: image.clone(), size_gb }) }
@@ -109,7 +109,7 @@ pub fn boot_disk(image: str, size_gb: i64 = 0) -> AttachedDisk {
 pub struct NetworkInterface {
     /// Its name or full name. If this and `subnetwork` are empty when creating, `default`.
     pub network: str = "",
-    /// Its full name, such as `regions/europe-west1/subnetworks/main`.
+    /// Its full name; see [[subnetwork_path]].
     pub subnetwork: str = "",
     /// The address inside the network. Google picks one if empty.
     pub network_ip: str = "",

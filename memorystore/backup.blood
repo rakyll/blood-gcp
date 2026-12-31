@@ -36,7 +36,7 @@ pub struct Backup {
 /// The backups of one instance.
 @derive(std.Eq, std.Show)
 pub struct BackupCollection {
-    /// Such as `projects/P/locations/L/backupCollections/C`, for [[Client.list_backups]].
+    /// Such as [[backup_collection_path]] makes, for [[Client.list_backups]].
     pub name: str = "",
     /// The full name of the instance.
     pub instance: str = "",

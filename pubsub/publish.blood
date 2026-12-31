@@ -22,7 +22,7 @@ pub fn text_message(text: str) -> Message { Message { data: std.bytes.of_str(tex
 /// Publishes to one topic.
 pub struct Publisher { priv client: view Client, priv topic: str }
 
-/// `topic` is a name such as `my-topic`, or `projects/P/topics/T` for one in another project.
+/// `topic` is a name such as `my-topic`, or what [[topic_path]] makes, for one in another project.
 /// Whether it exists shows on first use.
 pub fn Client.publisher(c: Client, topic: str) -> Publisher from { c } { Publisher { client: c, topic: topic.clone() } }
 

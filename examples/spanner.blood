@@ -13,8 +13,8 @@ pub fn main() -> u8 {
         try {
             let admin = spanner.DatabaseAdminClient.new()?
             defer spanner.DatabaseAdminClient.close(move admin)
-            let parent: str = "projects/$project/instances/$instance"
-            let db: str = "$parent/databases/blood-example"
+            let parent: str = spanner.instance_path(project, instance)?
+            let db: str = spanner.database_path(project, instance, "blood-example")?
             admin.create_database(parent, "blood-example", ["CREATE TABLE Accounts (Name STRING(MAX), Balance INT64) PRIMARY KEY (Name)"])?
             defer { try { admin.drop_database(db)? } catch { err => std.sys.Stdio.eprintln("could not delete the database: ${err.message}") } }
 

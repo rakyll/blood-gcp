@@ -81,8 +81,8 @@ priv fn routing(key: str, name: str) -> str {
     out
 }
 
-/// A log's full name. In it, a `/` in the ID is written `%2F`.
-priv fn log_path(project: str, id: str) -> str fails { grpc.Status } {
+/// A log's full name, for filters such as `logName="..."`. In it, a `/` in the ID is written `%2F`.
+pub fn log_path(project: str, id: str) -> str fails { grpc.Status } {
     if id.len() == 0 || id.len() > 511 { fail invalid("a log's ID has 1 to 511 characters") }
     for b in std.bytes.of_str(id) {
         // a-z, A-Z, 0-9, / _ - .

@@ -37,7 +37,7 @@ pub fn DatabaseAdminClient.close(move a: DatabaseAdminClient) needs { std.sys.Ne
     auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
 }
 
-/// Creates the database called `id` in `instance`, such as `projects/P/instances/I`, together
+/// Creates the database called `id` in `instance`, which [[instance_path]] names, together
 /// with any `CREATE TABLE` and similar statements, and waits until it is ready.
 pub fn DatabaseAdminClient.create_database(a: DatabaseAdminClient, instance: str, id: str, statements: [str] = [])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }

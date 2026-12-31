@@ -14,7 +14,7 @@ pub struct Disk {
     pub description: str = "",
     /// Sorted by key when read.
     pub labels: Vec<(str, str)> = [],
-    /// Make it from this image, such as `projects/debian-cloud/global/images/family/debian-12`.
+    /// Make it from this image; see [[image_family_path]] and [[image_path]].
     pub source_image: str = "",
     /// Make it from this snapshot, given by name.
     pub source_snapshot: str = "",
@@ -169,7 +169,7 @@ pub struct Image {
     pub description: str = "",
     /// Sorted by key when read.
     pub labels: Vec<(str, str)> = [],
-    /// Make it from this disk, such as `zones/europe-west1-b/disks/my-disk`. No running machine should be
+    /// Make it from this disk; see [[disk_path]]. No running machine should be
     /// using it.
     pub source_disk: str = "",
     /// Make it from this snapshot, given by name.

@@ -1,0 +1,27 @@
+/// Full names of things, for the calls and fields that take one.
+///
+/// Each fails with `.InvalidArgument` if a part is empty or could not be a name, for example because
+/// it has a `/` in it.
+namespace memorystore
+
+/// A network.
+pub fn network_path(project: str, network: str) -> str fails { grpc.Status } { "${auth.internal.path([("projects", project.clone())])?}/global/${auth.internal.path([("networks", network.clone())])?}" }
+
+/// What holds the backups of an instance, also after it is deleted.
+pub fn backup_collection_path(project: str, location: str, collection: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("locations", location.clone()), ("backupCollections", collection.clone())])? }
+
+/// One backup.
+pub fn backup_path(project: str, location: str, collection: str, backup: str) -> str fails { grpc.Status } { auth.internal.path([("projects", project.clone()), ("locations", location.clone()), ("backupCollections", collection.clone()), ("backups", backup.clone())])? }
+
+/// A file in Cloud Storage, such as `gs://my-bucket/file.rdb`.
+pub fn storage_uri(bucket: str, object: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(bucket, "bucket")?
+    if object.len() == 0 { fail invalid("the object needs a name") }
+    "gs://$bucket/$object"
+}
+
+test "paths" {
+    assert network_path("p", "default")? == "projects/p/global/networks/default" && storage_uri("b", "x.rdb")? == "gs://b/x.rdb"
+    assert backup_collection_path("p", "l", "c")? == "projects/p/locations/l/backupCollections/c" && backup_path("p", "l", "c", "b")? == "projects/p/locations/l/backupCollections/c/backups/b"
+    assert (try backup_path("p", "l", "c/d", "b")) is .Err(err) && err.code is .InvalidArgument
+}
