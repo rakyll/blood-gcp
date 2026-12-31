@@ -92,7 +92,7 @@ let objects = bkt.objects(storage.Query { prefix: "notes/" })
 while objects.next()? is .Some(attrs) { std.sys.Stdio.eprintln(attrs.name) }
 ```
 
-[`storage.blood`](examples/storage.blood) is a whole program. There are also
+[`storage.blood`](examples/storage.blood) is an example program. There are also
 `new_range_reader`, `attrs`, `update`, `delete`, `generation`, `copier_from` and `composer_from`. Some
 notes follow.
 
@@ -132,7 +132,7 @@ client.read_write_transaction { tx => try {
 } }?
 ```
 
-[`spanner.blood`](examples/spanner.blood) is a whole program. There are also
+[`spanner.blood`](examples/spanner.blood) is an example program. There are also
 `read_only_transaction`, `read_row`, `buffer_write`, `batch_update`, `partitioned_update`,
 `insert_or_update`, `key_range`, and `DatabaseAdminClient` for managing databases. Some notes follow.
 
@@ -168,7 +168,7 @@ while rows.next()? is .Some(row) {
 }
 ```
 
-[`bigquery.blood`](examples/bigquery.blood) is a whole program. There are also `run` for
+[`bigquery.blood`](examples/bigquery.blood) is an example program. There are also `run` for
 queries in the background, `dry_run`, `job_from_id`, `Table.read`, and `create`, `metadata`, `update`
 and `delete` for datasets and tables. Some notes follow.
 
@@ -199,7 +199,7 @@ for vm in vms.list("status=RUNNING")? { std.sys.Stdio.eprintln("${vm.name} ${vm.
 vms.stop("my-vm")?.wait()?
 ```
 
-[`compute.blood`](examples/compute.blood) is a whole program. Machines can also be started, reset,
+[`compute.blood`](examples/compute.blood) is an example program. Machines can also be started, reset,
 suspended, given other labels, metadata, tags, disks and types, and read from by
 `serial_port_output`. `aggregated_instances` lists those of every zone. There are likewise `disks`,
 `snapshots`, `images`, `firewalls`, `addresses`, `networks`, `subnetworks`, `machine_types` and
@@ -234,7 +234,7 @@ valkeys.update("my-cache", memorystore.InstanceToUpdate { shard_count: .Some(3) 
 valkeys.backup("my-cache")?.wait()?
 ```
 
-[`memorystore.blood`](examples/memorystore.blood) is a whole program. Instances can also be listed and
+[`memorystore.blood`](examples/memorystore.blood) is an example program. Instances can also be listed and
 deleted, and `certificate_authority` tells whom to trust when they use TLS. Backups are found with
 `list_backups` and `list_backup_collections`, copied with `export_backup`, and restored by creating
 an instance with `import_from`. Some notes follow.
@@ -267,7 +267,7 @@ servers.patch("my-db", sql.InstanceToUpdate { tier: .Some("db-custom-2-7680") })
 for ip in servers.get("my-db")?.ip_addresses { std.sys.Stdio.eprintln("${ip.type} ${ip.address}") }
 ```
 
-[`sql.blood`](examples/sql.blood) is a whole program. Instances can also be listed, restarted, stopped,
+[`sql.blood`](examples/sql.blood) is an example program. Instances can also be listed, restarted, stopped,
 deleted, copied with `clone_instance`, and moved to their second zone with `failover`. Setting
 `replica_of` makes a read-only copy, which `promote_replica` makes independent. `backup_runs` and
 `restore_backup` are for backups, `export_data` and `import_data` for files in Cloud Storage, and
@@ -303,7 +303,7 @@ client.subscriber("my-sub").receive { msg =>
 }?
 ```
 
-[`pubsub.blood`](examples/pubsub.blood) is a whole program. There are also `publish_all`,
+[`pubsub.blood`](examples/pubsub.blood) is an example program. There are also `publish_all`,
 `create_topic`, `create_subscription`, `update_subscription`, `seek_to_time`, and `list_topics`. Some
 notes follow.
 
@@ -344,7 +344,7 @@ provide { std.Log.Null } {
 client.flush()?
 ```
 
-[`logging.blood`](examples/logging.blood) is a whole program. There are also `log_sync`,
+[`logging.blood`](examples/logging.blood) is an example program. There are also `log_sync`,
 `logs` and `delete_log`, and `create_sink` and `create_metric` with the calls to read, change, list
 and delete them. An `Entry` can carry labels, a trace, an HTTP request and more. Some notes follow.
 
@@ -377,7 +377,7 @@ let payload = client.access_secret_version("projects/my-project/secrets/db-passw
 let password = payload.text()? // or payload.data for bytes
 ```
 
-[`secretmanager.blood`](examples/secretmanager.blood) is a whole program. There are also
+[`secretmanager.blood`](examples/secretmanager.blood) is an example program. There are also
 `list_secrets`, `update_secret`, `delete_secret`, `list_secret_versions`, and enabling, disabling and
 destroying versions. Some notes follow.
 
