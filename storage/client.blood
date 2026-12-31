@@ -1,0 +1,126 @@
+/// Cloud Storage, for buckets, and reading and writing the objects in them.
+///
+/// Every error is a [[grpc.Status]]. Its `code` says what went wrong, such as `.NotFound` when a bucket
+/// or object does not exist, `.FailedPrecondition` when [[Conditions]] do not hold.
+namespace storage
+
+priv const HOST: str = "storage.googleapis.com"
+priv const SERVICE: str = "/google.storage.v2.Storage/"
+priv const MAX_REPLY_BYTES: u64 = 268_435_456
+
+/// Settings for [[Client.new]].
+pub struct ClientOptions {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use, such as a regional one.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included, and for each wait for more data from a
+    /// [[Reader]]. Zero means no limit. Uploads have their own limit; see [[Writer]].
+    pub timeout_ms: u64 = 60_000,
+}
+
+/// A connection to Cloud Storage. Close it with [[Client.close]].
+pub struct Client {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv timeout_ms: u64,
+}
+
+/// Connects on first use. If the environment variable `STORAGE_EMULATOR_HOST_GRPC` is set, uses
+/// that emulator, without auth.
+pub fn Client.new(move options: ClientOptions = ClientOptions {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    let ClientOptions { credentials, endpoint, timeout_ms } = move options
+    if std.sys.Env.var_non_empty("STORAGE_EMULATOR_HOST_GRPC") is .Some(address) {
+        let local = auth.internal.Conn.new(auth.internal.Endpoint.emulator(address)?, auth.Credentials.anonymous())?
+        return Client { conn: std.sync.Mutex.new(move local), timeout_ms }
+    }
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let conn = auth.internal.Conn.new(auth.internal.Endpoint.google(endpoint ?? HOST)?, move creds)?
+    Client { conn: std.sync.Mutex.new(move conn), timeout_ms }
+}
+
+/// Closes the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { conn, .. } = move c
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// Makes a call with one request and one reply, again after temporary errors if `idempotent`.
+priv fn call(c: Client, method: str, request: [u8], params: str, idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    call_by(c, method, request, params, idempotent, auth.internal.deadline_after(c.timeout_ms))?
+}
+
+priv fn call_by(c: Client, method: str, request: [u8], params: str, idempotent: bool, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let backoff = auth.internal.Backoff.new()
+    loop {
+        try {
+            let options = call_options(params, time_left(deadline)?)
+            break c.conn.with { mut conn => conn.unary("$SERVICE$method", request, options)? }
+        } catch { err => if !idempotent || !worth_retrying(err) || !backoff.pause(deadline) { fail err } }
+    }
+}
+
+priv fn call_options(params: str, timeout_ms: u64) -> auth.internal.CallOptions {
+    auth.internal.CallOptions { timeout_ms, idempotent: false, headers: [("x-goog-request-params", params.clone())] }
+}
+
+/// The `x-goog-request-params` header, by which Google routes a request.
+priv fn routing(key: str, value: str) -> str {
+    let out: str = "$key="
+    std.url.encode_form_bytes(mut out, value)
+    out
+}
+
+/// Milliseconds until `deadline`, at least one; zero when there is no deadline.
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } fails { grpc.Status } {
+    if deadline == std.u64.MAX { return 0 }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail grpc.Status.deadline_exceeded("the call took too long") }
+    (deadline - now) / 1_000_000 + 1
+}
+
+/// The errors Google's Storage clients treat as temporary.
+priv fn worth_retrying(err: grpc.Status) -> bool {
+    err.code is .Unavailable | .ResourceExhausted | .Internal | .DeadlineExceeded
+}
+
+/// Not `.Internal`, which would be retried. A reply that makes no sense will not improve.
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.new(.DataLoss, "the server sent an invalid reply: $what") }
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail bad_reply("$e") }
+}
+
+priv fn mask(move paths: Vec<str>) -> Option<googleapis.protobuf.FieldMask> {
+    .Some(googleapis.protobuf.FieldMask { paths })
+}
+
+priv fn time_from_proto(t: Option<googleapis.protobuf.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(x) = t else { return .None }
+    // Years outside 1677 to 2262 do not fit.
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Timestamp { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}
+
+priv fn time_to_proto(t: std.time.Timestamp) -> googleapis.protobuf.Timestamp {
+    let nanos: i64 = t.ns % 1_000_000_000
+    let seconds: i64 = t.ns / 1_000_000_000
+    if nanos < 0 { nanos += 1_000_000_000; seconds -= 1 }
+    googleapis.protobuf.Timestamp { seconds, nanos: nanos.to_i32() }
+}

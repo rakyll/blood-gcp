@@ -1,0 +1,41 @@
+/// Creates a dataset with a table, inserts rows, queries them, and deletes everything.
+///
+/// Run it as `bigquery PROJECT`. To run it for free, start the unofficial emulator
+/// (https://github.com/goccy/bigquery-emulator) and set `BIGQUERY_EMULATOR_HOST` to its address.
+/// Otherwise it uses, and Google may charge a little for, the project you name.
+namespace examples.bigquery
+
+pub fn main() -> u8 {
+    // Only the emulator needs this kind of client, for plain HTTP; `http.Client.Host` will do for Google.
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else {
+            std.sys.Stdio.eprintln("usage: bigquery PROJECT")
+            return 2
+        }
+        try {
+            let client = bigquery.Client.new(project)?
+            defer bigquery.Client.close(move client)
+            let ds = client.dataset("blood_example")
+            ds.create()?
+            defer { try { ds.delete(true)? } catch { err => std.sys.Stdio.eprintln("could not delete the dataset: ${err.message}") } }
+
+            let users = ds.table("users")
+            users.create(bigquery.TableMetadata { schema: [
+                bigquery.FieldSchema { name: "id", type: "INT64", required: true },
+                bigquery.FieldSchema { name: "name", type: "STRING" },
+            ] })?
+            users.inserter()?.put([[("id", .Int64(1)), ("name", .String("Ada"))], [("id", .Int64(2)), ("name", .String("Grace"))]])?
+
+            let q = client.query("SELECT id, name FROM ${users.sql_name()} WHERE id >= @least ORDER BY id")
+            q.parameters = [bigquery.QueryParameter { name: "least", value: .Int64(1) }]
+            let rows = q.read()?
+            while rows.next()? is .Some(row) {
+                std.sys.Stdio.eprintln("${row.column<i64>(0)?} ${row.column_by_name<Option<str>>("name")? ?? "nameless"}")
+            }
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}

@@ -1,0 +1,12 @@
+/// A client for Google Cloud BigQuery.
+Package {
+    name: "bigquery"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "auth", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e4dba41cdcd1a146f946d356912254eb60ef2e55", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

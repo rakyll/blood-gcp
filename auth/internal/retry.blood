@@ -1,0 +1,29 @@
+/// Waiting between attempts.
+namespace auth.internal
+
+priv const BACKOFF_FIRST_MS: u64 = 100
+priv const BACKOFF_MAX_MS: u64 = 10_000
+
+/// Pauses that double each time, up to ten seconds, with a random part so that many clients
+/// do not all come back at once.
+pub struct Backoff { priv next_ms: u64 }
+
+pub fn Backoff.new() -> Backoff { Backoff { next_ms: BACKOFF_FIRST_MS } }
+
+/// Waits before the next attempt. Returns `false`, without waiting, when the wait would pass
+/// `deadline` (monotonic nanoseconds; `std.u64.MAX` for none).
+pub fn Backoff.pause(mut b: Backoff, deadline: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let half: u64 = b.next_ms / 2
+    let wait_ms: u64 = half + random_below(half + 1)
+    b.next_ms = std.num.min<u64>(b.next_ms * 2, BACKOFF_MAX_MS)
+    if deadline != std.u64.MAX && std.sys.Clock.now() + wait_ms * 1_000_000 >= deadline { return false }
+    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    true
+}
+
+priv fn random_below(n: u64) -> u64 needs { std.sys.Random } {
+    try {
+        let raw: Vec<u8> = std.sys.Random.bytes(8)?
+        std.bytes.load_u64_be(raw.view_of(), 0) % n
+    } catch { _ => n / 2 }
+}

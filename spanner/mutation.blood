@@ -1,0 +1,196 @@
+/// Changes, the keys of rows, and SQL statements.
+namespace spanner
+
+/// A change to one row, or a deletion of several. See [[Client.apply]] and
+/// [[ReadWriteTransaction.buffer_write]].
+@derive(std.Eq, std.Show)
+pub struct Mutation { priv pb: googleapis.spanner.v1.Mutation }
+
+/// Adds a row, which must not exist yet. `values[i]` goes into `columns[i]`.
+pub fn insert(table: str, columns: [str], values: [Value]) -> Mutation { mutation(.Insert(write(table, columns, values))) }
+
+/// Changes a row, which must exist. Columns left out keep their values.
+pub fn update(table: str, columns: [str], values: [Value]) -> Mutation { mutation(.Update(write(table, columns, values))) }
+
+/// Adds a row, or changes it if it exists, keeping the values of columns left out.
+pub fn insert_or_update(table: str, columns: [str], values: [Value]) -> Mutation { mutation(.InsertOrUpdate(write(table, columns, values))) }
+
+/// Adds a row, replacing any that exists; columns left out become `NULL`.
+pub fn replace(table: str, columns: [str], values: [Value]) -> Mutation { mutation(.Replace(write(table, columns, values))) }
+
+/// Deletes the rows with these keys. Those that do not exist are ignored.
+pub fn delete(table: str, keys: KeySet) -> Mutation {
+    mutation(.Delete(googleapis.spanner.v1.Mutation_Delete { table: table.clone(), key_set: .Some(keys.pb.clone()) }))
+}
+
+/// As [[insert]], with each column beside its value.
+pub fn insert_map(table: str, row: [(str, Value)]) -> Mutation { mutation(.Insert(write_map(table, row))) }
+
+/// As [[update]], with each column beside its value.
+pub fn update_map(table: str, row: [(str, Value)]) -> Mutation { mutation(.Update(write_map(table, row))) }
+
+/// As [[insert_or_update]], with each column beside its value.
+pub fn insert_or_update_map(table: str, row: [(str, Value)]) -> Mutation { mutation(.InsertOrUpdate(write_map(table, row))) }
+
+/// As [[replace]], with each column beside its value.
+pub fn replace_map(table: str, row: [(str, Value)]) -> Mutation { mutation(.Replace(write_map(table, row))) }
+
+priv fn mutation(op: googleapis.spanner.v1.Mutation_Operation) -> Mutation {
+    Mutation { pb: googleapis.spanner.v1.Mutation { operation: .Some(op.clone()) } }
+}
+
+priv fn write(table: str, columns: [str], values: [Value]) -> googleapis.spanner.v1.Mutation_Write {
+    let names: Vec<str> = []
+    for c in columns { names.push(c.clone()) }
+    googleapis.spanner.v1.Mutation_Write { table: table.clone(), columns: names, values: [list_to_proto(values)] }
+}
+
+priv fn write_map(table: str, row: [(str, Value)]) -> googleapis.spanner.v1.Mutation_Write {
+    let names: Vec<str> = []
+    let list = googleapis.protobuf.ListValue {}
+    for (name, value) in row {
+        names.push(name.clone())
+        list.values.push(value_to_proto(value))
+    }
+    googleapis.spanner.v1.Mutation_Write { table: table.clone(), columns: names, values: [list] }
+}
+
+// ---- Keys --------------------------------------------------------------------------------
+
+/// Which rows to read or delete. A key is the values of the primary key's columns, in order, or
+/// of an index's.
+@derive(std.Eq, std.Show)
+pub struct KeySet { priv pb: googleapis.spanner.v1.KeySet }
+
+/// One row, as in `key([.String("alice")])`.
+pub fn key(parts: [Value]) -> KeySet { KeySet { pb: googleapis.spanner.v1.KeySet { keys: [list_to_proto(parts)] } } }
+
+/// Several rows, one for each key.
+pub fn key_set_from_keys(keys: [Vec<Value>]) -> KeySet {
+    let pb = googleapis.spanner.v1.KeySet {}
+    for k in keys { pb.keys.push(list_to_proto(k.view_of())) }
+    KeySet { pb }
+}
+
+/// Every row.
+pub fn all_keys() -> KeySet { KeySet { pb: googleapis.spanner.v1.KeySet { r#all: true } } }
+
+/// Everything in any of `sets`.
+pub fn key_sets(sets: [KeySet]) -> KeySet {
+    let pb = googleapis.spanner.v1.KeySet {}
+    for s in sets {
+        if s.pb.r#all { pb.r#all = true }
+        for k in s.pb.keys { pb.keys.push(k.clone()) }
+        for r in s.pb.ranges { pb.ranges.push(r.clone()) }
+    }
+    KeySet { pb }
+}
+
+/// Whether a range includes the keys at its ends.
+@derive(Copy, std.Eq, std.Show)
+pub enum KeyRangeKind {
+    /// The start but not the end. The usual choice.
+    ClosedOpen,
+    ClosedClosed,
+    OpenClosed,
+    OpenOpen,
+}
+
+/// The rows from `start` to `end`. Either may give only the key's first columns, and then stands
+/// for every key that begins so. `key_range([.Int64(5)], [.Int64(5)], .ClosedClosed)` is every row
+/// whose first key column is 5.
+pub fn key_range(start: [Value], end: [Value], kind: KeyRangeKind = .ClosedOpen) -> KeySet {
+    let from = list_to_proto(start)
+    let to = list_to_proto(end)
+    let range = googleapis.spanner.v1.KeyRange {
+        start_key_type: .Some(if kind is .ClosedOpen | .ClosedClosed { .StartClosed(from) } else { .StartOpen(from) }),
+        end_key_type: .Some(if kind is .ClosedClosed | .OpenClosed { .EndClosed(to) } else { .EndOpen(to) }),
+    }
+    KeySet { pb: googleapis.spanner.v1.KeySet { ranges: [range] } }
+}
+
+// ---- Statements --------------------------------------------------------------------------
+
+/// A query or change in SQL. Write `@name` for a value and give it in `params`; never paste
+/// values into the SQL itself, or someone may smuggle in SQL of their own.
+@derive(std.Eq, std.Show)
+pub struct Statement { pub sql: str, pub params: Vec<(str, Value)> = [] }
+
+pub fn new_statement(sql: str) -> Statement { Statement { sql: sql.clone() } }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Priority { Low, Medium, High }
+
+/// Settings for [[ReadOnlyTransaction.query]], [[ReadWriteTransaction.update]] and the like.
+@derive(std.Eq, std.Show)
+pub struct QueryOptions {
+    /// `High` unless set.
+    pub priority: Option<Priority> = .None,
+    /// Labels the query in Spanner's statistics tables.
+    pub request_tag: str = "",
+}
+
+/// Settings for reading rows by key.
+@derive(std.Eq, std.Show)
+pub struct ReadOptions {
+    /// Read from this index; the keys are then the index's, and so must the columns be.
+    pub index: str = "",
+    /// Stop after this many rows. Zero means no limit.
+    pub limit: u64 = 0,
+    /// `High` unless set.
+    pub priority: Option<Priority> = .None,
+    /// Labels the read in Spanner's statistics tables.
+    pub request_tag: str = "",
+}
+
+priv fn request_options(priority: Option<Priority>, request_tag: str, transaction_tag: str) -> Option<googleapis.spanner.v1.RequestOptions> {
+    if priority is .None && request_tag.len() == 0 && transaction_tag.len() == 0 { return .None }
+    let out = googleapis.spanner.v1.RequestOptions { request_tag: request_tag.clone(), transaction_tag: transaction_tag.clone() }
+    if priority is .Some(p) { out.priority = match p { .Low => .Low, .Medium => .Medium, .High => .High } }
+    .Some(out)
+}
+
+priv fn params_to_proto(params: [(str, Value)]) -> Option<googleapis.protobuf.Struct> {
+    if params.len() == 0 { return .None }
+    let out = googleapis.protobuf.Struct {}
+    for (name, value) in params {
+        out.fields.push(googleapis.protobuf.Struct_FieldsEntry { key: name.clone(), value: .Some(value_to_proto(value)) })
+    }
+    .Some(out)
+}
+
+/// A request that still needs a session and a transaction.
+priv fn sql_request(s: Statement, options: QueryOptions, transaction_tag: str) -> googleapis.spanner.v1.ExecuteSqlRequest fails { grpc.Status } {
+    if s.sql.len() == 0 { fail invalid("the SQL statement is empty") }
+    let out = googleapis.spanner.v1.ExecuteSqlRequest {
+        sql: s.sql.clone(),
+        params: params_to_proto(s.params.view_of()),
+        request_options: request_options(options.priority, options.request_tag, transaction_tag),
+    }
+    for (name, value) in s.params {
+        if type_of(value) is .Some(t) { out.param_types.push(googleapis.spanner.v1.ExecuteSqlRequest_ParamTypesEntry { key: name.clone(), value: .Some(t.clone()) }) }
+    }
+    out
+}
+
+priv fn read_request(table: str, keys: KeySet, columns: [str], options: ReadOptions, transaction_tag: str) -> googleapis.spanner.v1.ReadRequest {
+    let names: Vec<str> = []
+    for c in columns { names.push(c.clone()) }
+    googleapis.spanner.v1.ReadRequest {
+        table: table.clone(),
+        index: options.index.clone(),
+        columns: names,
+        key_set: .Some(keys.pb.clone()),
+        limit: options.limit.to_i64(),
+        request_options: request_options(options.priority, options.request_tag, transaction_tag),
+    }
+}
+
+/// How many rows a statement changed.
+priv fn row_count(stats: Option<googleapis.spanner.v1.ResultSetStats>) -> i64 fails { grpc.Status } {
+    if stats is .Some(s) {
+        if s.row_count is .Some(.RowCountExact(n)) { return n }
+        if s.row_count is .Some(.RowCountLowerBound(n)) { return n }
+    }
+    fail invalid("this statement does not change rows; use query instead")
+}

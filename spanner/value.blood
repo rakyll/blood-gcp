@@ -1,0 +1,264 @@
+/// The values a column can hold.
+namespace spanner
+
+/// One value, for writing, for query parameters and in results. To read a column as an ordinary
+/// Blood type, use [[Row.column]].
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    Float32(f32),
+    String(str),
+    Bytes(Vec<u8>),
+    /// Only years 1677 to 2262 fit.
+    Timestamp(std.time.Timestamp),
+    Date(std.time.Date),
+    /// A decimal number as text, such as `12.50`.
+    Numeric(str),
+    /// A JSON document as text.
+    Json(str),
+    Uuid(str),
+    /// An ISO 8601 duration, such as `P1Y2M`.
+    Interval(str),
+    /// Elements of one type, or `Null`.
+    Array(Vec<Value>),
+    /// Field names and values. Only in queries; a table cannot store one.
+    Struct(Vec<(str, Value)>),
+    /// When written, becomes the time of the commit. The column needs the option
+    /// `allow_commit_timestamp=true`. Never read back.
+    CommitTimestamp,
+}
+
+/// Types a column can be read as. `Option<T>` also accepts `NULL`, which is otherwise an error.
+pub trait FromValue {
+    fn from_value(v: Value) -> Self fails { grpc.Status }
+    /// Reads a whole `ARRAY` column. Write it as `spanner.array_from_value(v)?`.
+    fn list_from_value(v: Value) -> Vec<Self> fails { grpc.Status }
+}
+
+/// Reads an `ARRAY` element by element.
+pub fn array_from_value<T: FromValue>(v: Value) -> Vec<T> fails { grpc.Status } {
+    let .Array(items) = v else { fail wrong_type(v, "an array") }
+    let out: Vec<T> = []
+    for x in items { out.push(T.from_value(x)?) }
+    out
+}
+
+impl FromValue for bool {
+    fn from_value(v: Value) -> bool fails { grpc.Status } { if v is .Bool(x) { x } else { fail wrong_type(v, "a bool") } }
+    fn list_from_value(v: Value) -> Vec<bool> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for i64 {
+    fn from_value(v: Value) -> i64 fails { grpc.Status } { if v is .Int64(x) { x } else { fail wrong_type(v, "an i64") } }
+    fn list_from_value(v: Value) -> Vec<i64> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for f64 {
+    fn from_value(v: Value) -> f64 fails { grpc.Status } { if v is .Float64(x) { x } else { fail wrong_type(v, "an f64") } }
+    fn list_from_value(v: Value) -> Vec<f64> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for f32 {
+    fn from_value(v: Value) -> f32 fails { grpc.Status } { if v is .Float32(x) { x } else { fail wrong_type(v, "an f32") } }
+    fn list_from_value(v: Value) -> Vec<f32> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for std.time.Timestamp {
+    fn from_value(v: Value) -> std.time.Timestamp fails { grpc.Status } { if v is .Timestamp(x) { x } else { fail wrong_type(v, "a time") } }
+    fn list_from_value(v: Value) -> Vec<std.time.Timestamp> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for std.time.Date {
+    fn from_value(v: Value) -> std.time.Date fails { grpc.Status } { if v is .Date(x) { x } else { fail wrong_type(v, "a date") } }
+    fn list_from_value(v: Value) -> Vec<std.time.Date> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for str {
+    fn from_value(v: Value) -> str fails { grpc.Status } {
+        match v {
+            .String(x) | .Numeric(x) | .Json(x) | .Uuid(x) | .Interval(x) => x.clone(),
+            _ => fail wrong_type(v, "a str"),
+        }
+    }
+    fn list_from_value(v: Value) -> Vec<str> fails { grpc.Status } { array_from_value(v)? }
+}
+
+/// Only so that `BYTES` can be read as `Vec<u8>`; no column holds a single byte.
+impl FromValue for u8 {
+    fn from_value(v: Value) -> u8 fails { grpc.Status } { fail wrong_type(v, "a u8") }
+    fn list_from_value(v: Value) -> Vec<u8> fails { grpc.Status } {
+        let .Bytes(x) = v else { fail wrong_type(v, "bytes") }
+        x.clone()
+    }
+}
+
+impl FromValue for Value {
+    fn from_value(v: Value) -> Value fails { grpc.Status } { v.clone() }
+    fn list_from_value(v: Value) -> Vec<Value> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(v: Value) -> Option<T> fails { grpc.Status } {
+        if v is .Null { .None } else { .Some(T.from_value(v)?) }
+    }
+    fn list_from_value(v: Value) -> Vec<Option<T>> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(v: Value) -> Vec<T> fails { grpc.Status } { T.list_from_value(v)? }
+    fn list_from_value(v: Value) -> Vec<Vec<T>> fails { grpc.Status } { array_from_value(v)? }
+}
+
+priv fn wrong_type(v: Value, wanted: str) -> grpc.Status {
+    if v is .Null { return invalid("the value is NULL; read it as an Option") }
+    let kind: str = match v {
+        .Null => "NULL",
+        .Bool(_) => "BOOL",
+        .Int64(_) => "INT64",
+        .Float64(_) => "FLOAT64",
+        .Float32(_) => "FLOAT32",
+        .String(_) => "STRING",
+        .Bytes(_) => "BYTES",
+        .Timestamp(_) | .CommitTimestamp => "TIMESTAMP",
+        .Date(_) => "DATE",
+        .Numeric(_) => "NUMERIC",
+        .Json(_) => "JSON",
+        .Uuid(_) => "UUID",
+        .Interval(_) => "INTERVAL",
+        .Array(_) => "ARRAY",
+        .Struct(_) => "STRUCT",
+    }
+    invalid("a $kind cannot be read as $wanted")
+}
+
+// ---- Conversions -------------------------------------------------------------------------
+
+priv fn pb_value(k: googleapis.protobuf.Value_Kind) -> googleapis.protobuf.Value { googleapis.protobuf.Value { kind: .Some(k.clone()) } }
+
+priv fn float_to_proto(x: f64) -> googleapis.protobuf.Value {
+    if x.is_nan() { pb_value(.StringValue("NaN")) }
+    else if x == std.f64.INFINITY { pb_value(.StringValue("Infinity")) }
+    else if x == -std.f64.INFINITY { pb_value(.StringValue("-Infinity")) }
+    else { pb_value(.NumberValue(x)) }
+}
+
+priv fn value_to_proto(v: Value) -> googleapis.protobuf.Value {
+    match v {
+        .Null => pb_value(.NullValue(.NullValue)),
+        .Bool(x) => pb_value(.BoolValue(x)),
+        .Int64(x) => pb_value(.StringValue("$x")),
+        .Float64(x) => float_to_proto(x),
+        .Float32(x) => float_to_proto(x.to_f64()),
+        .String(x) | .Numeric(x) | .Json(x) | .Uuid(x) | .Interval(x) => pb_value(.StringValue(x.clone())),
+        .Bytes(x) => pb_value(.StringValue(std.enc.base64_str(x.view_of(), .Standard))),
+        .Timestamp(x) => pb_value(.StringValue(std.time.format_rfc3339(x))),
+        .Date(x) => pb_value(.StringValue(std.time.format_date(x))),
+        .Array(xs) => pb_value(.ListValue(list_to_proto(xs))),
+        .Struct(fields) => {
+            let list = googleapis.protobuf.ListValue {}
+            for f in fields { list.values.push(value_to_proto(f.1)) }
+            pb_value(.ListValue(list))
+        },
+        .CommitTimestamp => pb_value(.StringValue("spanner.commit_timestamp()")),
+    }
+}
+
+priv fn list_to_proto(values: [Value]) -> googleapis.protobuf.ListValue {
+    let list = googleapis.protobuf.ListValue {}
+    for v in values { list.values.push(value_to_proto(v)) }
+    list
+}
+
+/// The type of a query parameter, or `.None` where the value does not say, such as a `Null`. The
+/// server then works it out from the query.
+priv fn type_of(v: Value) -> Option<googleapis.spanner.v1.Type> {
+    let code: googleapis.spanner.v1.TypeCode = match v {
+        .Null => return .None,
+        .Bool(_) => .Bool,
+        .Int64(_) => .Int64,
+        .Float64(_) => .Float64,
+        .Float32(_) => .Float32,
+        .String(_) => .r#String,
+        .Bytes(_) => .Bytes,
+        .Timestamp(_) | .CommitTimestamp => .Timestamp,
+        .Date(_) => .Date,
+        .Numeric(_) => .Numeric,
+        .Json(_) => .Json,
+        .Uuid(_) => .Uuid,
+        .Interval(_) => .Interval,
+        .Array(xs) => {
+            for x in xs {
+                if type_of(x) is .Some(t) {
+                    return .Some(googleapis.spanner.v1.Type { code: .Array, array_element_type: .Some(std.Box.new(t.clone())) })
+                }
+            }
+            return .None
+        },
+        .Struct(fields) => {
+            let out = googleapis.spanner.v1.StructType {}
+            for f in fields {
+                let .Some(t) = type_of(f.1) else { return .None }
+                out.fields.push(googleapis.spanner.v1.StructType_Field { name: f.0.clone(), r#type: .Some(t.clone()) })
+            }
+            return .Some(googleapis.spanner.v1.Type { code: .Struct, struct_type: .Some(out) })
+        },
+    }
+    .Some(googleapis.spanner.v1.Type { code })
+}
+
+priv fn value_from_proto(t: googleapis.spanner.v1.Type, pb: googleapis.protobuf.Value) -> Value fails { grpc.Status } {
+    let .Some(kind) = pb.kind else { fail bad_reply("an empty value") }
+    if kind is .NullValue(_) { return .Null }
+    match t.code {
+        .Bool => { if kind is .BoolValue(x) { return .Bool(x) } },
+        .Float64 | .Float32 => {
+            let x: f64 = match kind {
+                .NumberValue(n) => n,
+                .StringValue("NaN") => std.f64.NAN,
+                .StringValue("Infinity") => std.f64.INFINITY,
+                .StringValue("-Infinity") => -std.f64.INFINITY,
+                _ => fail bad_reply("a malformed ${t.code}"),
+            }
+            return if t.code is .Float32 { .Float32(x.to_f32()) } else { .Float64(x) }
+        },
+        .Array => {
+            if kind is .ListValue(list) && t.array_element_type is .Some(element) {
+                let out: Vec<Value> = []
+                for x in list.values { out.push(value_from_proto(element.view(), x)?) }
+                return .Array(out)
+            }
+        },
+        .Struct => {
+            if kind is .ListValue(list) && t.struct_type is .Some(s) && s.fields.len() == list.values.len() {
+                let out: Vec<(str, Value)> = []
+                for i in 0..s.fields.len() {
+                    let .Some(field) = s.fields[i].r#type else { fail bad_reply("a field without a type") }
+                    out.push((s.fields[i].name.clone(), value_from_proto(field, list.values[i])?))
+                }
+                return .Struct(out)
+            }
+        },
+        _ => { if kind is .StringValue(text) { return value_from_text(t.code, text)? } },
+    }
+    fail bad_reply("a malformed ${t.code}")
+}
+
+priv fn value_from_text(code: googleapis.spanner.v1.TypeCode, text: str) -> Value fails { grpc.Status } {
+    try {
+        match code {
+            .Int64 | .Enum => .Int64(std.text.parse_i64(text)?),
+            .r#String => .String(text.clone()),
+            .Bytes | .Proto => .Bytes(std.enc.base64_decode_vec(text, .Standard)?),
+            .Timestamp => .Timestamp(std.time.parse_rfc3339(text)?),
+            .Date => .Date(std.time.parse_date(text)?),
+            .Numeric => .Numeric(text.clone()),
+            .Json => .Json(text.clone()),
+            .Uuid => .Uuid(text.clone()),
+            .Interval => .Interval(text.clone()),
+            _ => .Json(text.clone()),
+        }
+    } catch { _ => fail grpc.Status.out_of_range("the $code \"$text\" cannot be represented") }
+}

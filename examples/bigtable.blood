@@ -1,0 +1,47 @@
+/// Creates a table, writes to it, reads it back and deletes it.
+///
+/// Run it as `bigtable PROJECT INSTANCE`. To run it for free, start an emulator with
+/// `gcloud beta emulators bigtable start` and set `BIGTABLE_EMULATOR_HOST=localhost:8086`.
+/// Otherwise it uses, and Google charges for, the instance you name.
+namespace examples.bigtable
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else { return usage() }
+        let .Some(instance) = std.sys.Env.arg(1) else { return usage() }
+        try {
+            let admin = bigtable.AdminClient.new(project, instance)?
+            defer bigtable.AdminClient.close(move admin)
+            admin.create_table_from_conf(bigtable.TableConf {
+                table_id: "blood-example",
+                families: [("links", .MaxVersions(1))],
+            })?
+            defer { try { admin.delete_table("blood-example")? } catch { err => std.sys.Stdio.eprintln("could not delete the table: ${err.message}") } }
+
+            let client = bigtable.Client.new(project, instance)?
+            defer bigtable.Client.close(move client)
+            let tbl = client.open("blood-example")
+
+            let m = bigtable.Mutation.new()
+            m.set("links", "example.com", bigtable.now(), "1")
+            m.set("links", "example.com", bigtable.now(), "2")
+            tbl.apply("com.google.cloud", m)?
+
+            tbl.read_rows(bigtable.prefix_range("com.google."), bigtable.ReadOptions {}) { row =>
+                for item in row.family("links") {
+                    std.sys.Stdio.eprintln("${row.key_text()} links to ${std.text.from_utf8_lossy(item.column.view_of())}")
+                }
+                true
+            }?
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bigtable PROJECT INSTANCE")
+    2
+}

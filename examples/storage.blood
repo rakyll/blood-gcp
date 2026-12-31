@@ -1,0 +1,48 @@
+/// Creates a bucket, writes an object to it, reads it back, and deletes both.
+///
+/// Run it as `storage PROJECT BUCKET`, with a bucket name nobody else has used. To run it for free,
+/// start Google's emulator (https://github.com/googleapis/storage-testbench) and set
+/// `STORAGE_EMULATOR_HOST_GRPC` to its gRPC address. Otherwise it uses, and Google charges for,
+/// the project you name.
+namespace examples.storage
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else { return usage() }
+        let .Some(name) = std.sys.Env.arg(1) else { return usage() }
+        try {
+            let client = storage.Client.new()?
+            defer storage.Client.close(move client)
+            let bkt = client.bucket(name)
+            bkt.create(project)?
+            defer { try { bkt.delete()? } catch { err => std.sys.Stdio.eprintln("could not delete the bucket: ${err.message}") } }
+
+            let obj = bkt.object("notes/hello.txt")
+            let w = obj.new_writer()
+            w.attrs.content_type = "text/plain"
+            w.write("Hello from Blood!\n")?
+            w.close()?
+            defer { try { obj.delete()? } catch { err => std.sys.Stdio.eprintln("could not delete the object: ${err.message}") } }
+
+            let objects = bkt.objects(storage.Query { prefix: "notes/" })
+            while objects.next()? is .Some(attrs) {
+                std.sys.Stdio.eprintln("${attrs.name}: ${attrs.size} bytes of ${attrs.content_type}")
+            }
+
+            let r = obj.new_reader()?
+            defer r.close()
+            while r.read()? is .Some(piece) {
+                std.sys.Stdio.eprintln(std.text.from_utf8_lossy(piece.view_of()))
+            }
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: storage PROJECT BUCKET")
+    2
+}

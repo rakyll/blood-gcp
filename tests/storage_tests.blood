@@ -1,0 +1,309 @@
+/// The Storage client against Google's emulator. Run with `./test.sh`, which starts it; without
+/// it these tests are skipped. `GCP_TEST_STORAGE_FLAKY` is the same emulator behind a proxy that
+/// misbehaves, described in the Storage test server's `main.go`.
+namespace gcp_tests
+
+priv fn gcs(address: str, move options: storage.ClientOptions = storage.ClientOptions {}) -> storage.Client
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("STORAGE_EMULATOR_HOST_GRPC", address.clone())])?) } { storage.Client.new(move options)? }
+}
+
+priv fn contents(o: storage.ObjectHandle) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let r = o.new_reader()?
+    defer r.close()
+    r.read_all()?
+}
+
+/// `n` bytes that differ from place to place, so that a lost or repeated part shows.
+priv fn noise(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let x: u64 = 88_172_645_463_325_252
+    for _ in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push((x & 255).to_u8())
+    }
+    out
+}
+
+test "buckets can be created, inspected, changed, listed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_STORAGE") else { return }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        let bkt = client.bucket("admin-one")
+        match (try bkt.attrs()) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+
+        let rule = storage.LifecycleRule { action: .SetStorageClass("NEARLINE"), condition: storage.LifecycleCondition { age_in_days: .Some(30), matches_prefix: ["logs/"], created_before: .Some(storage.Date { year: 2030, month: 2, day: 1 }) } }
+        bkt.create("p", storage.BucketAttrs { storage_class: "STANDARD", labels: [("team", "a"), ("env", "test")], lifecycle: [rule.clone()], requester_pays: true })?
+        client.bucket("admin-two").create("p")?
+        let attrs = bkt.attrs()?
+        assert attrs.name == "admin-one" && !attrs.versioning_enabled && attrs.requester_pays && !attrs.uniform_bucket_level_access
+        assert attrs.labels == [("env", "test"), ("team", "a")]
+        assert attrs.lifecycle == [rule]
+        assert attrs.created is .Some(_) && attrs.metageneration > 0
+
+        // The emulator merges new settings into old ones, so unlike Google it cannot turn a setting
+        // off or remove rules; only turning on is tested.
+        let after = bkt.with_conditions(storage.BucketConditions { metageneration_match: .Some(attrs.metageneration) })
+            .update(storage.BucketAttrsToUpdate { versioning_enabled: .Some(true), set_labels: [("env", "prod")], delete_labels: ["team"], uniform_bucket_level_access: .Some(true), public_access_prevention: .Some("enforced") })?
+        assert after.versioning_enabled && after.labels == [("env", "prod")] && after.lifecycle == attrs.lifecycle
+        assert after.requester_pays && after.uniform_bucket_level_access && after.public_access_prevention == "enforced"
+        assert after.metageneration > attrs.metageneration
+        let stale = bkt.with_conditions(storage.BucketConditions { metageneration_match: .Some(attrs.metageneration) })
+        match (try stale.update(storage.BucketAttrsToUpdate { requester_pays: .Some(true) })) { .Err(err) => assert err.code is .FailedPrecondition, _ => assert false }
+
+        let names: Vec<str> = []
+        let buckets = client.buckets("p")
+        while buckets.next()? is .Some(b) { names.push(b.name.clone()) }
+        assert names.contains("admin-one") && names.contains("admin-two")
+
+        client.bucket("admin-two").delete()?
+        bkt.delete()?
+        match (try bkt.attrs()) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+    }
+}
+
+test "objects can be written, read, changed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_STORAGE") else { return }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        client.bucket("objects").create("p")?
+        let obj = client.bucket("objects").object("a dir/hello & bye.txt")
+        match (try obj.new_reader()) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+
+        let w = obj.new_writer()
+        w.attrs.content_type = "text/plain"
+        w.attrs.metadata = [("b", "2"), ("a", "1")]
+        w.attrs.custom_time = .Some(std.time.parse_rfc3339("2001-02-03T04:05:06.5Z")?)
+        w.write("hello, ")?
+        w.write("")?
+        w.write("world")?
+        w.close()?
+        assert w.attrs.size == 12 && w.attrs.generation > 0 && w.attrs.crc32c == std.hash.crc32c("hello, world")
+        match (try w.write("more")) { .Err(err) => assert err.code is .FailedPrecondition, _ => assert false }
+
+        let attrs = obj.attrs()?
+        assert attrs.bucket == "objects" && attrs.name == "a dir/hello & bye.txt" && attrs.size == 12
+        assert attrs.content_type == "text/plain" && attrs.md5.len() == 16
+        assert attrs.custom_time is .Some(t) && std.time.format_rfc3339(t).starts_with("2001-02-03T04:05:06.5")
+        assert attrs.metadata.contains(("a", "1")) && attrs.metadata.contains(("b", "2"))
+
+        let r = obj.new_reader()?
+        defer r.close()
+        assert r.size() == 12 && r.remain() == 12 && r.attrs.content_type == "text/plain"
+        assert text(r.read_all()?) == "hello, world"
+        assert r.remain() == 0 && r.read()? is .None
+
+        let ranges: Vec<(i64, i64, str, u64)> = [(7, -1, "world", 7), (0, 5, "hello", 0), (-3, -1, "rld", 9), (-99, -1, "hello, world", 0), (7, 99, "world", 7), (3, 0, "", 3)]
+        for (offset, length, want, start) in ranges {
+            let part = obj.new_range_reader(offset, length)?
+            defer part.close()
+            assert part.start_offset == start && part.size() == 12
+            assert text(part.read_all()?) == want
+        }
+        match (try obj.new_range_reader(99, -1)) { .Err(err) => assert err.code is .OutOfRange, _ => assert false }
+        match (try obj.new_range_reader(-3, 2)) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+
+        let after = obj.update(storage.ObjectAttrsToUpdate { content_type: .Some("text/html"), cache_control: .Some("no-store"), metadata: .Some([("a", "9")]) })?
+        assert after.content_type == "text/html" && after.cache_control == "no-store" && after.metageneration > attrs.metageneration
+        assert after.metadata.contains(("a", "9")) && after.generation == attrs.generation
+
+        obj.delete()?
+        match (try obj.attrs()) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+        match (try obj.delete()) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+    }
+}
+
+test "conditions protect newer versions, and old versions can be read" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_STORAGE") else { return }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        client.bucket("versions").create("p", storage.BucketAttrs { versioning_enabled: true })?
+        let obj = client.bucket("versions").object("o")
+        let fresh = obj.with_conditions(storage.Conditions { does_not_exist: true })
+        let w = fresh.new_writer()
+        w.write("one")?
+        w.close()?
+        let first: i64 = w.attrs.generation
+        let clash = fresh.new_writer()
+        clash.write("two")?
+        match (try clash.close()) { .Err(err) => assert err.code is .FailedPrecondition, _ => assert false }
+
+        let next = obj.with_conditions(storage.Conditions { generation_match: .Some(first) }).new_writer()
+        next.write("two")?
+        next.close()?
+        assert next.attrs.generation != first
+        assert text(contents(obj)?) == "two"
+        assert text(contents(obj.generation(first))?) == "one"
+
+        let count: u64 = 0
+        let versions = client.bucket("versions").objects(storage.Query { versions: true })
+        while versions.next()? is .Some(_) { count += 1 }
+        assert count == 2
+
+        let muddled = obj.with_conditions(storage.Conditions { does_not_exist: true, generation_match: .Some(first) })
+        match (try muddled.attrs()) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+        let past = obj.generation(first).new_writer()
+        match (try past.close()) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+    }
+}
+
+test "objects can be listed, copied, joined and moved" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_STORAGE") else { return }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        let bkt = client.bucket("many")
+        bkt.create("p")?
+        client.bucket("other").create("p")?
+        for name in ["a/1", "a/2", "b/1", "top"] {
+            let w = bkt.object(name).new_writer()
+            w.attrs.content_type = "text/x-$name"
+            w.write("<$name>")?
+            w.close()?
+        }
+        let seen: Vec<str> = []
+        let folders = bkt.objects(storage.Query { delimiter: "/" })
+        while folders.next()? is .Some(o) { seen.push(if o.prefix.len() > 0 { "folder ${o.prefix}" } else { o.name.clone() }) }
+        assert seen == ["top", "folder a/", "folder b/"]
+        let some = bkt.objects(storage.Query { prefix: "a/", start_offset: "a/2" })
+        assert some.next()? is .Some(o) && o.name == "a/2"
+        assert some.next()? is .None && some.next()? is .None
+
+        let copy = client.bucket("other").object("copy")
+        let plain = copy.copier_from(bkt.object("top")).run()?
+        assert plain.bucket == "other" && plain.name == "copy" && plain.content_type == "text/x-top"
+        let changed = copy.copier_from(bkt.object("top"))
+        changed.attrs.content_type = "text/new"
+        assert changed.run()?.content_type == "text/new"
+        assert text(contents(copy)?) == "<top>"
+
+        let joined = bkt.object("joined").composer_from([bkt.object("a/1"), bkt.object("a/2"), bkt.object("a/1")])
+        joined.attrs.content_type = "text/joined"
+        let result = joined.run()?
+        assert result.name == "joined" && result.content_type == "text/joined" && result.size == 15
+        assert text(contents(bkt.object("joined"))?) == "<a/1><a/2><a/1>"
+        match (try copy.composer_from([bkt.object("top")]).run()) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+
+        assert bkt.object("top").move_to(storage.MoveObjectDestination { object: "moved" })?.name == "moved"
+        match (try bkt.object("top").attrs()) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+        assert text(contents(bkt.object("moved"))?) == "<top>"
+    }
+}
+
+test "large and empty objects arrive whole" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_STORAGE") else { return }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        let bkt = client.bucket("sizes")
+        bkt.create("p")?
+        let data: Vec<u8> = noise(5_000_000)
+        // Either side of a chunk, which is 1 MiB here.
+        for n in [0u64, 1, 1_048_575, 1_048_576, 1_048_577, 2_097_152, 5_000_000] {
+            let w = bkt.object("o$n").new_writer()
+            w.chunk_size = 1_000_000
+            // In uneven pieces.
+            let at: u64 = 0
+            while at < n {
+                let to: u64 = std.num.min<u64>(n, at + 700_001)
+                w.write(data.view_of()[at..to])?
+                at = to
+            }
+            w.close()?
+            assert w.attrs.size == n
+            let r = bkt.object("o$n").new_reader()?
+            defer r.close()
+            assert r.read_all()? == data.slice(0, n)
+        }
+        // Several readers can be open at once, and one abandoned.
+        let one = bkt.object("o5000000").new_reader()?
+        let two = bkt.object("o5000000").new_range_reader(2_000_000, 1_500_000)?
+        assert one.read()? is .Some(_)
+        assert two.read_all()? == data.slice(2_000_000, 3_500_000)
+        one.close()
+        assert bkt.object("o1").attrs()?.size == 1
+    }
+}
+
+test "uploads and downloads survive a misbehaving server" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_STORAGE_FLAKY") else { return }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        let bkt = client.bucket("flaky")
+        bkt.create("p")?
+        let data: Vec<u8> = noise(13_000_000)
+        let w = bkt.object("large").new_writer()
+        w.chunk_size = 4_194_304
+        w.write(data.view_of())?
+        w.close()?
+        assert w.attrs.size == 13_000_000 && w.attrs.name == "large"
+        assert contents(bkt.object("large"))? == data
+        let part = bkt.object("large").new_range_reader(1_000_001, 9_000_000)?
+        assert part.read_all()? == data.slice(1_000_001, 10_000_001)
+
+        // Small ones are repeated only with a condition.
+        let once: u64 = 0
+        for i in 0..6 {
+            let small = bkt.object("small$i").with_conditions(storage.Conditions { generation_match: .Some(0) }).new_writer()
+            small.write("x")?
+            match (try small.close()) {
+                .Ok(_) => once += 1,
+                // The first attempt had worked, but its reply was lost.
+                .Err(err) => assert err.code is .FailedPrecondition,
+            }
+        }
+        assert once > 0
+        let failures: u64 = 0
+        for i in 0..3 {
+            let risky = bkt.object("risky$i").new_writer()
+            risky.write("x")?
+            if (try risky.close()) is .Err(err) { assert err.code is .Unavailable; failures += 1 }
+        }
+        assert failures == 2
+
+        let names: Vec<str> = []
+        let small = bkt.objects(storage.Query { prefix: "small" })
+        while small.next()? is .Some(o) { names.push(o.name.clone()) }
+        assert names == ["small0", "small1", "small2", "small3", "small4", "small5"]
+    }
+}
+
+test "damaged and stalled downloads are noticed" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(plain) = server("GCP_TEST_STORAGE") else { return }
+        let .Some(address) = server("GCP_TEST_STORAGE_FLAKY") else { return }
+        let good = gcs(plain)?
+        defer storage.Client.close(move good)
+        good.bucket("damage").create("p")?
+        let data: Vec<u8> = noise(5_000_000)
+        for name in ["corrupt", "wrongsum", "stall"] {
+            let w = good.bucket("damage").object(name).new_writer()
+            w.write(data.view_of())?
+            w.close()?
+        }
+        let client = gcs(address)?
+        defer storage.Client.close(move client)
+        match (try client.bucket("damage").object("corrupt").new_reader()) { .Err(err) => assert err.code is .DataLoss, _ => assert false }
+
+        let r = client.bucket("damage").object("wrongsum").new_reader()?
+        match (try r.read_all()) { .Err(err) => assert err.code is .DataLoss, _ => assert false }
+        assert r.remain() > 0
+
+        let hasty = gcs(address, storage.ClientOptions { timeout_ms: 3_000 })?
+        defer storage.Client.close(move hasty)
+        let s = hasty.bucket("damage").object("stall").new_reader()?
+        let got: Vec<u8> = s.read()? ?? []
+        match (try s.read()) { .Err(err) => assert err.code is .DeadlineExceeded, _ => assert false }
+        // Reading again asks for the rest afresh.
+        got.push_bytes(s.read_all()?.view_of())
+        assert got == data
+    }
+}

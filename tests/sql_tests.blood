@@ -1,0 +1,221 @@
+/// The Cloud SQL client against an imitation of Google's service, described in the SQL test server's
+/// `main.go`, since Google has no emulator for it. Run with `./test.sh`, which starts it; without it
+/// these tests are skipped.
+namespace gcp_tests
+
+priv fn sql_at(address: str) -> sql.Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    sql.Client.new("p", sql.ClientConfig { credentials: .Some(auth.Credentials.anonymous()), endpoint: .Some("http://$address") })?
+}
+
+/// An instance with nothing special about it.
+priv fn plain(name: str) -> sql.Instance { sql.Instance { name: name.clone(), database_version: "POSTGRES_17", tier: "db-f1-micro" } }
+
+test "a Cloud SQL instance comes back as it was asked for" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        let want = sql.Instance {
+            name: "full", database_version: "POSTGRES_17", location: "europe-west1", tier: "db-custom-2-7680", edition: .EnterprisePlus, high_availability: true, disk_size_gb: 20, disk_type: "PD_HDD", storage_auto_resize: false,
+            labels: [("a", "1"), ("b", "2")], database_flags: [("max_connections", "50"), ("log_statement", "a \"b\"")], authorized_networks: [sql.AuthorizedNetwork { value: "203.0.113.0/24", name: "office" }, sql.AuthorizedNetwork { value: "198.51.100.1/32" }],
+            private_network: "projects/p/global/networks/default", ssl_mode: .EncryptedOnly, backups: sql.BackupConfiguration { enabled: true, start_time: "03:00", point_in_time_recovery: true, retained_backups: 9 },
+            maintenance_window: sql.MaintenanceWindow { day: 7, hour: 0 }, zone: "europe-west1-b", deletion_protection: true,
+        }
+        let op = all.insert(want, "hunter2")?
+        assert !op.poll()? && all.get("full")?.state is .PendingCreate
+        op.wait()?
+        op.wait()?
+        let got = all.get("full")?
+        assert got.state is .Runnable && got.connection_name == "p:europe-west1:full" && got.server_ca_certificate.starts_with("-----BEGIN") && got.service_account.contains("@") && got.installed_version == "POSTGRES_17_5"
+        assert got.created == .Some(std.time.parse_rfc3339("2024-01-02T03:04:05.678Z")?) && got.ip_addresses == [sql.IpAddress { type: "PRIMARY", address: "203.0.113.7" }, sql.IpAddress { type: "OUTGOING", address: "203.0.113.8" }]
+        assert got == sql.Instance { state: got.state, connection_name: got.connection_name.clone(), server_ca_certificate: got.server_ca_certificate.clone(), service_account: got.service_account.clone(), installed_version: got.installed_version.clone(), created: got.created, ip_addresses: got.ip_addresses.clone(), ..want.clone() }
+
+        assert code_of(try all.delete("full")) is .Some(.InvalidArgument)
+        all.patch("full", sql.InstanceToUpdate { deletion_protection: .Some(false) })?.wait()?
+        all.delete("full")?.wait()?
+        assert code_of(try all.get("full")) is .Some(.NotFound)
+    }
+}
+
+test "only what is named changes in a Cloud SQL instance" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        let start = sql.Instance { labels: [("a", "1"), ("b", "2")], database_flags: [("x", "1")], authorized_networks: [sql.AuthorizedNetwork { value: "203.0.113.0/24" }], maintenance_window: sql.MaintenanceWindow { day: 1, hour: 5 }, ssl_mode: .EncryptedOnly, ..plain("change") }
+        all.insert(start, "x")?.wait()?
+        let before = all.get("change")?
+        assert before.public_ip && before.location == "us-central1" && before.edition is .Enterprise && before.disk_size_gb == 10 && !before.high_availability && !before.backups.enabled
+
+        all.patch("change", sql.InstanceToUpdate { tier: .Some("db-g1-small"), labels: .Some([("b", "3"), ("c", "4")]) })?.wait()?
+        let now = all.get("change")?
+        assert now == sql.Instance { tier: "db-g1-small", labels: [("b", "3"), ("c", "4")], ..before.clone() }
+
+        // Everything can be emptied and turned off again.
+        all.patch("change", sql.InstanceToUpdate { labels: .Some([]), database_flags: .Some([]), authorized_networks: .Some([]), maintenance_window: .Some(sql.MaintenanceWindow {}), storage_auto_resize: .Some(false), private_network: .Some("projects/p/global/networks/default") })?.wait()?
+        all.patch("change", sql.InstanceToUpdate { public_ip: .Some(false), stopped: .Some(true), disk_size_gb: .Some(30), high_availability: .Some(true), backups: .Some(sql.BackupConfiguration { enabled: true, point_in_time_recovery: true }), ssl_mode: .Some(.ClientCertificateRequired), edition: .Some(.EnterprisePlus), database_version: .Some("POSTGRES_18") })?.wait()?
+        let last = all.get("change")?
+        assert last.labels.len() == 0 && last.database_flags.len() == 0 && last.authorized_networks.len() == 0 && last.maintenance_window == (sql.MaintenanceWindow {}) && !last.storage_auto_resize && !last.public_ip
+        assert last.stopped && last.disk_size_gb == 30 && last.high_availability && last.backups.enabled && last.backups.point_in_time_recovery && last.backups.retained_backups == 7 && last.ssl_mode is .ClientCertificateRequired && last.edition is .EnterprisePlus && last.database_version == "POSTGRES_18"
+        assert code_of(try all.restart("change")) is .Some(.InvalidArgument)
+        all.patch("change", sql.InstanceToUpdate { stopped: .Some(false), backups: .Some(sql.BackupConfiguration {}) })?.wait()?
+        assert !all.get("change")?.stopped && !all.get("change")?.backups.enabled && !all.get("change")?.backups.point_in_time_recovery
+        all.restart("change")?.wait()?
+
+        assert code_of(try all.patch("change", sql.InstanceToUpdate {})) is .Some(.InvalidArgument) && code_of(try all.patch("change", sql.InstanceToUpdate { disk_size_gb: .Some(20) })) is .Some(.InvalidArgument)
+        assert code_of(try all.patch("change", sql.InstanceToUpdate { maintenance_window: .Some(sql.MaintenanceWindow { day: 8 }) })) is .Some(.InvalidArgument)
+        all.delete("change")?.wait()?
+    }
+}
+
+test "Cloud SQL instances can be copied, failed over and listed" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        all.insert(sql.Instance { location: "asia-east1", high_availability: true, backups: sql.BackupConfiguration { enabled: true, point_in_time_recovery: true }, ..plain("one") }, "x")?.wait()?
+        all.failover("one")?.wait()?
+        all.insert(sql.Instance { name: "one-replica", replica_of: "one" })?.wait()?
+        let replica = all.get("one-replica")?
+        assert replica.replica_of == "one" && replica.location == "asia-east1" && replica.tier == "db-f1-micro" && replica.database_version == "POSTGRES_17" && all.get("one")?.replicas == ["one-replica"]
+        assert code_of(try all.failover("one-replica")) is .Some(.InvalidArgument)
+        all.promote_replica("one-replica")?.wait()?
+        assert all.get("one-replica")?.replica_of == "" && all.get("one")?.replicas.len() == 0
+
+        let at = std.time.parse_rfc3339("2024-01-02T03:04:05.678901Z")?
+        all.clone_instance("one", "one-then", .Some(at))?.wait()?
+        assert all.get("one-then")?.labels == [("at", "${at.ns}")]
+        all.clone_instance("one", "one-now")?.wait()?
+        assert all.get("one-now")?.labels.len() == 0 && code_of(try all.clone_instance("one", "one-now")) is .Some(.AlreadyExists)
+
+        let found = all.list("region:asia-east1")?
+        let names: Vec<str> = []
+        for x in found.instances { names.push(x.name.clone()) }
+        assert names == ["one", "one-now", "one-replica", "one-then"] && found.warnings == ["mars1: The region cannot be reached."] && all.list("region:nope")?.instances.len() == 0
+        let going = client.instances()
+        for name in names { going.delete(name)?.wait()? }
+    }
+}
+
+test "failures of Cloud SQL say why" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        for x in [sql.Instance { name: "bad" }, sql.Instance { name: "bad", database_version: "POSTGRES_17" }, sql.Instance { name: "bad", tier: "db-f1-micro" }, sql.Instance { public_ip: false, ..plain("bad") }, plain("a/b"), sql.Instance { backups: sql.BackupConfiguration { point_in_time_recovery: true }, ..plain("bad") }] {
+            assert code_of(try all.insert(x, "x")) is .Some(.InvalidArgument)
+        }
+        assert code_of(try all.insert(sql.Instance { name: "bad", replica_of: "nope" })) is .Some(.NotFound) && code_of(try all.get("../x")) is .Some(.InvalidArgument) && code_of(try client.databases("a/b").list()) is .Some(.InvalidArgument)
+        let doomed = all.insert(sql.Instance { location: "nowhere", ..plain("doomed") }, "x")?
+        for _ in 0..2 { assert (try doomed.wait()) is .Err(err) && err.code is .ResourceExhausted && err.message.contains("enough resources") }
+        assert doomed.info()?.error.contains("enough resources")
+
+        let op = all.insert(plain("busy"), "x")?
+        assert code_of(try client.databases("busy").insert(sql.Database { name: "d" })) is .Some(.FailedPrecondition)
+        // Another program can wait for it too.
+        let same = client.operation(op.name())?
+        same.wait()?
+        assert op.poll()? && code_of(try client.operation("nope")?.poll()) is .Some(.NotFound) && code_of(try op.cancel()) is .Some(.InvalidArgument)
+        assert code_of(try all.insert(plain("busy"), "x")) is .Some(.AlreadyExists)
+        // What may have been done is not done again, which would say that it exists.
+        assert code_of(try client.databases("busy").insert(sql.Database { name: "lost" })) is .Some(.Unavailable)
+        let history = client.list_operations("busy")?
+        assert history.len() == 2 && history[0].type == "CREATE_DATABASE" && !history[0].done && history[1] == sql.OperationInfo { name: op.name(), type: "CREATE", instance: "busy", done: true, error: "", started: .Some(std.time.parse_rfc3339("2024-02-01T00:00:01Z")?), ended: .Some(std.time.parse_rfc3339("2024-02-01T00:00:02.5Z")?) }
+        client.operation(history[0].name)?.wait()?
+        assert client.databases("busy").get("lost")?.name == "lost"
+        all.delete("busy")?.wait()?
+    }
+}
+
+test "Cloud SQL databases and users can be managed" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        all.insert(sql.Instance { name: "my", database_version: "MYSQL_8_4", tier: "db-f1-micro", backups: sql.BackupConfiguration { enabled: true, point_in_time_recovery: true } })?.wait()?
+        assert all.get("my")?.backups.point_in_time_recovery
+        let databases = client.databases("my")
+        databases.insert(sql.Database { name: "a", charset: "utf8mb4", collation: "utf8mb4_bin" })?.wait()?
+        databases.insert(sql.Database { name: "b" })?.wait()?
+        assert databases.list()? == [sql.Database { name: "a", charset: "utf8mb4", collation: "utf8mb4_bin" }, sql.Database { name: "b", charset: "UTF8", collation: "en_US.UTF8" }] && databases.get("a")?.charset == "utf8mb4"
+        databases.delete("a")?.wait()?
+        assert code_of(try databases.get("a")) is .Some(.NotFound) && databases.list()?.len() == 1
+
+        let users = client.users("my")
+        users.insert(sql.User { name: "ada", host: "%", database_roles: ["reader"] }, "hunter2")?.wait()?
+        users.insert(sql.User { name: "ada&co", host: "10.0.0.%" }, "x")?.wait()?
+        users.insert(sql.User { name: "bob@example.com", type: .IamUser })?.wait()?
+        assert users.list()? == [sql.User { name: "ada&co", host: "10.0.0.%" }, sql.User { name: "ada", host: "%", database_roles: ["reader"] }, sql.User { name: "bob@example.com", type: .IamUser }, sql.User { name: "root", host: "%" }]
+        users.set_password("ada&co", "new \"one\"", "10.0.0.%")?.wait()?
+        assert users.list()?[0].database_roles == ["password is new \"one\""] && code_of(try users.set_password("ada", "x")) is .Some(.NotFound) && code_of(try users.set_password("ada", "")) is .Some(.InvalidArgument)
+        users.delete("ada", "%")?.wait()?
+        users.delete("bob@example.com")?.wait()?
+        assert users.list()?.len() == 2
+        assert code_of(try users.insert(sql.User { name: "" }, "x")) is .Some(.InvalidArgument) && code_of(try users.insert(sql.User { name: "c", type: .IamUser }, "x")) is .Some(.InvalidArgument) && code_of(try users.insert(sql.User { name: "c", type: .Other })) is .Some(.InvalidArgument)
+        all.delete("my")?.wait()?
+    }
+}
+
+test "Cloud SQL backups can be made and restored" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        all.insert(plain("kept"), "x")?.wait()?
+        let databases = client.databases("kept")
+        let backups = client.backup_runs("kept")
+        databases.insert(sql.Database { name: "precious" })?.wait()?
+        for text in ["first", "", "doomed"] { backups.insert(text)?.wait()? }
+        let made = backups.list()?
+        assert made.len() == 3 && made[0].status is .Failed && made[0].error == "no luck" && made[2].description == "first" && made[2].status is .Successful && !made[2].automated && made[2].id > 1_000_000_000_000
+        assert made[2].started == .Some(std.time.parse_rfc3339("2023-11-14T22:13:20Z")?) && made[2].ended is .Some(_) && backups.get(made[2].id)? == made[2]
+        databases.delete("precious")?.wait()?
+        all.restore_backup("kept", made[2].id)?.wait()?
+        assert databases.get("precious")?.name == "precious"
+        all.insert(plain("other"), "x")?.wait()?
+        assert code_of(try all.restore_backup("other", made[2].id)) is .Some(.NotFound)
+        all.restore_backup("other", made[2].id, "kept")?.wait()?
+        assert client.databases("other").get("precious")?.name == "precious"
+        backups.delete(made[0].id)?.wait()?
+        assert backups.list()?.len() == 2 && code_of(try backups.get(made[0].id)) is .Some(.NotFound) && code_of(try backups.get(0)) is .Some(.InvalidArgument) && code_of(try all.restore_backup("kept", 0)) is .Some(.InvalidArgument)
+        for name in ["kept", "other"] { all.delete(name)?.wait()? }
+    }
+}
+
+test "Cloud SQL data can be exported and imported" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SQL") else { return }
+        let client = sql_at(address)?
+        defer sql.Client.close(move client)
+        let all = client.instances()
+        let databases = client.databases("moved")
+        all.insert(plain("moved"), "x")?.wait()?
+        all.export_data("moved", sql.ExportContext { uri: "gs://b/dump.sql.gz", databases: ["postgres"], tables: ["t"], schema_only: true, offload: true })?.wait()?
+        all.import_data("moved", sql.ImportContext { uri: "gs://b/dump.sql.gz", database: "d", user: "ada" })?.wait()?
+        let first = databases.get("imported")?
+        assert first.collation == "d/ada//[]" && first.charset.contains("\"offload\":true") && first.charset.contains("\"schemaOnly\":true") && first.charset.contains("\"tables\":[\"t\"]") && first.charset.contains("\"databases\":[\"postgres\"]")
+        all.export_data("moved", sql.ExportContext { uri: "gs://b/t.csv", databases: ["postgres"], csv_query: "SELECT 1" })?.wait()?
+        all.import_data("moved", sql.ImportContext { uri: "gs://b/t.csv", database: "d", csv_table: "t", csv_columns: ["x", "y"] })?.wait()?
+        let second = databases.get("imported")?
+        assert second.collation == "d//t/[x y]" && second.charset.contains("\"selectQuery\":\"SELECT 1\"")
+
+        let refused = all.export_data("moved", sql.ExportContext { uri: "gs://forbidden/x" })?
+        assert (try refused.wait()) is .Err(err) && err.message.contains("cannot write")
+        let stopped = all.export_data("moved", sql.ExportContext { uri: "gs://b/slow" })?
+        stopped.cancel()?
+        assert code_of(try stopped.wait()) is .Some(.Cancelled)
+        assert code_of(try all.export_data("moved", sql.ExportContext { uri: "/tmp/x" })) is .Some(.InvalidArgument) && code_of(try all.export_data("moved", sql.ExportContext { uri: "gs://b/x", csv_query: "q", schema_only: true })) is .Some(.InvalidArgument)
+        assert code_of(try all.import_data("moved", sql.ImportContext { uri: "gs://b/x", csv_table: "t" })) is .Some(.InvalidArgument) && code_of(try all.import_data("moved", sql.ImportContext { uri: "gs://b/x", database: "d", csv_columns: ["c"] })) is .Some(.InvalidArgument)
+        all.delete("moved")?.wait()?
+
+        let tiers = client.tiers()?
+        assert tiers.len() == 2 && tiers[0] == sql.Tier { name: "db-f1-micro", ram_bytes: 643_825_664, disk_quota_bytes: 3_298_534_883_328, regions: ["us-central1", "europe-west1"] } && tiers[1].regions.len() == 0
+    }
+}

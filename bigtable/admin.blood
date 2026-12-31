@@ -1,0 +1,227 @@
+/// Bigtable's tables, for creating, changing and deleting them.
+namespace bigtable
+
+priv const ADMIN_HOST: str = "bigtableadmin.googleapis.com"
+priv const ADMIN_SERVICE: str = "/google.bigtable.admin.v2.BigtableTableAdmin/"
+
+/// A client for the tables of one Bigtable instance. Close it with [[AdminClient.close]].
+pub struct AdminClient {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv instance: str,
+    priv timeout_ms: u64,
+}
+
+/// Which old cells Bigtable may delete.
+@derive(std.Eq, std.Show)
+pub enum GCPolicy {
+    /// Keep everything.
+    NoGC,
+    /// Keep the newest this many cells in each column.
+    MaxVersions(i32),
+    /// Keep cells newer than this.
+    MaxAge(std.time.Duration),
+    /// Delete what any of these would.
+    Union(Vec<GCPolicy>),
+    /// Delete only what all of these would.
+    Intersection(Vec<GCPolicy>),
+}
+
+/// A table to create with [[AdminClient.create_table_from_conf]].
+pub struct TableConf {
+    pub table_id: str,
+    /// Column families and what to keep in each.
+    pub families: Vec<(str, GCPolicy)> = [],
+    /// Keys at which to split the table from the start.
+    pub split_keys: Vec<Vec<u8>> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct FamilyInfo { pub name: str, pub gc_policy: GCPolicy }
+
+@derive(std.Eq, std.Show)
+pub struct TableInfo { pub families: Vec<FamilyInfo>, pub deletion_protection: bool }
+
+/// A client for managing tables in `project`'s `instance`. Finds credentials and emulators as
+/// [[Client.new]] does.
+pub fn AdminClient.new(project: str, instance: str, move options: ClientOptions = ClientOptions {}) -> AdminClient
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    let timeout_ms: u64 = options.timeout_ms
+    let conn = connect(ADMIN_HOST, move options)?
+    AdminClient { conn: std.sync.Mutex.new(move conn), instance: "projects/$project/instances/$instance", timeout_ms }
+}
+
+/// Closes the connection.
+pub fn AdminClient.close(move c: AdminClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let AdminClient { conn, .. } = move c
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+/// The names of the instance's tables.
+pub fn AdminClient.tables(c: AdminClient) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let names: Vec<str> = []
+    let request = googleapis.bigtable.admin.v2.ListTablesRequest { parent: c.instance.clone(), view: .NameOnly }
+    let lead: str = "${c.instance}/tables/"
+    loop {
+        let bytes: Vec<u8> = c.unary("ListTables", "parent", c.instance, request.encode().view_of(), true)?
+        let reply = decoded(try googleapis.bigtable.admin.v2.ListTablesResponse.decode(bytes.view_of(), wire_limits()))?
+        for t in reply.tables { names.push(if t.name.starts_with(lead) { t.name[lead.len..t.name.len].clone() } else { t.name.clone() }) }
+        if reply.next_page_token.len == 0 { break names }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// Creates a table with no column families.
+pub fn AdminClient.create_table(c: AdminClient, table: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.create_table_from_conf(TableConf { table_id: table.clone() })?
+}
+
+/// Creates a table already split at `split_keys`.
+pub fn AdminClient.create_presplit_table(c: AdminClient, table: str, move split_keys: Vec<Vec<u8>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.create_table_from_conf(TableConf { table_id: table.clone(), split_keys })?
+}
+
+/// Creates a table with everything `conf` describes.
+pub fn AdminClient.create_table_from_conf(c: AdminClient, conf: TableConf)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let table = googleapis.bigtable.admin.v2.Table {}
+    for (name, policy) in conf.families {
+        table.column_families.push(googleapis.bigtable.admin.v2.Table_ColumnFamiliesEntry { key: name.clone(), value: .Some(family_proto(policy)) })
+    }
+    let request = googleapis.bigtable.admin.v2.CreateTableRequest { parent: c.instance.clone(), table_id: conf.table_id.clone(), table: .Some(table) }
+    for key in conf.split_keys { request.initial_splits.push(googleapis.bigtable.admin.v2.CreateTableRequest_Split { key: key.clone() }) }
+    let _ = c.unary("CreateTable", "parent", c.instance, request.encode().view_of(), false)?
+}
+
+/// Deletes a table and everything in it.
+pub fn AdminClient.delete_table(c: AdminClient, table: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.bigtable.admin.v2.DeleteTableRequest { name: c.path(table) }
+    let _ = c.unary("DeleteTable", "name", request.name, request.encode().view_of(), false)?
+}
+
+/// A table's column families, in order of name, and settings.
+pub fn AdminClient.table_info(c: AdminClient, table: str) -> TableInfo
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.bigtable.admin.v2.GetTableRequest { name: c.path(table), view: .SchemaView }
+    let bytes: Vec<u8> = c.unary("GetTable", "name", request.name, request.encode().view_of(), true)?
+    let pb = decoded(try googleapis.bigtable.admin.v2.Table.decode(bytes.view_of(), wire_limits()))?
+    let families: Vec<FamilyInfo> = []
+    for e in pb.column_families {
+        let policy: GCPolicy = match e.value { .Some(f) => match f.gc_rule { .Some(r) => policy_from_proto(r), .None => .NoGC }, .None => .NoGC }
+        families.push(FamilyInfo { name: e.key.clone(), gc_policy: policy })
+    }
+    families.sort_by { (a: FamilyInfo, b: FamilyInfo) -> std.Ordering => a.name.cmp(b.name) }
+    TableInfo { families, deletion_protection: pb.deletion_protection }
+}
+
+/// Adds a column family that keeps everything.
+pub fn AdminClient.create_column_family(c: AdminClient, table: str, family: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.modify(table, family, .Create(family_proto(.NoGC)))?
+}
+
+/// Deletes a column family and everything in it.
+pub fn AdminClient.delete_column_family(c: AdminClient, table: str, family: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.modify(table, family, .Drop(true))?
+}
+
+/// Changes what a column family keeps.
+pub fn AdminClient.set_gc_policy(c: AdminClient, table: str, family: str, policy: GCPolicy)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.modify(table, family, .Update(family_proto(policy)))?
+}
+
+/// Deletes every row whose key starts with `prefix`, which may not be empty.
+pub fn AdminClient.drop_row_range(c: AdminClient, table: str, prefix: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if prefix.len() == 0 { fail grpc.Status.invalid_argument("the prefix is empty; use drop_all_rows to empty a table") }
+    c.drop(table, .RowKeyPrefix(prefix.to_vec()))?
+}
+
+/// Deletes every row in a table, keeping the table.
+pub fn AdminClient.drop_all_rows(c: AdminClient, table: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.drop(table, .DeleteAllDataFromTable(true))?
+}
+
+priv fn AdminClient.drop(c: AdminClient, table: str, move target: googleapis.bigtable.admin.v2.DropRowRangeRequest_Target)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.bigtable.admin.v2.DropRowRangeRequest { name: c.path(table), target: .Some(target) }
+    let _ = c.unary("DropRowRange", "name", request.name, request.encode().view_of(), false)?
+}
+
+priv fn AdminClient.modify(c: AdminClient, table: str, family: str, move change: googleapis.bigtable.admin.v2.ModifyColumnFamiliesRequest_Modification_Mod)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.bigtable.admin.v2.ModifyColumnFamiliesRequest {
+        name: c.path(table),
+        modifications: [googleapis.bigtable.admin.v2.ModifyColumnFamiliesRequest_Modification { id: family.clone(), mod: .Some(change) }],
+    }
+    let _ = c.unary("ModifyColumnFamilies", "name", request.name, request.encode().view_of(), false)?
+}
+
+priv fn AdminClient.path(c: AdminClient, table: str) -> str { "${c.instance}/tables/$table" }
+
+priv fn AdminClient.unary(c: AdminClient, method: str, param: str, name: str, request: [u8], idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let params: str = "$param="
+    std.url.encode_form_bytes(mut params, name)
+    let call = auth.internal.CallOptions { timeout_ms: c.timeout_ms, idempotent, headers: [("x-goog-request-params", params)] }
+    c.conn.with { mut conn => conn.unary("$ADMIN_SERVICE$method", request, call)? }
+}
+
+priv fn family_proto(policy: GCPolicy) -> googleapis.bigtable.admin.v2.ColumnFamily {
+    googleapis.bigtable.admin.v2.ColumnFamily { gc_rule: .Some(policy_proto(policy)) }
+}
+
+priv fn policy_proto(p: GCPolicy) -> googleapis.bigtable.admin.v2.GcRule {
+    match p {
+        .NoGC => googleapis.bigtable.admin.v2.GcRule {},
+        .MaxVersions(n) => googleapis.bigtable.admin.v2.GcRule { rule: .Some(.MaxNumVersions(n)) },
+        .MaxAge(d) => googleapis.bigtable.admin.v2.GcRule {
+            rule: .Some(.MaxAge(googleapis.protobuf.Duration { seconds: d.ns / 1_000_000_000, nanos: (d.ns % 1_000_000_000).to_i32() })),
+        },
+        .Union(list) => googleapis.bigtable.admin.v2.GcRule { rule: .Some(.Union(googleapis.bigtable.admin.v2.GcRule_Union { rules: policy_protos(list) })) },
+        .Intersection(list) => googleapis.bigtable.admin.v2.GcRule { rule: .Some(.Intersection(googleapis.bigtable.admin.v2.GcRule_Intersection { rules: policy_protos(list) })) },
+    }
+}
+
+priv fn policy_protos(list: Vec<GCPolicy>) -> Vec<googleapis.bigtable.admin.v2.GcRule> {
+    let out: Vec<googleapis.bigtable.admin.v2.GcRule> = []
+    for p in list { out.push(policy_proto(p)) }
+    out
+}
+
+priv fn policy_from_proto(r: googleapis.bigtable.admin.v2.GcRule) -> GCPolicy {
+    match r.rule {
+        .Some(.MaxNumVersions(n)) => .MaxVersions(n),
+        .Some(.MaxAge(d)) => .MaxAge(std.time.nanos((d.seconds * 1_000_000_000 + d.nanos.to_i64()).to_u64())),
+        .Some(.Union(u)) => .Union(policies(u.rules)),
+        .Some(.Intersection(x)) => .Intersection(policies(x.rules)),
+        .None => .NoGC,
+    }
+}
+
+priv fn policies(rules: Vec<googleapis.bigtable.admin.v2.GcRule>) -> Vec<GCPolicy> {
+    let out: Vec<GCPolicy> = []
+    for r in rules { out.push(policy_from_proto(r)) }
+    out
+}

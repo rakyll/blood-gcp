@@ -1,0 +1,50 @@
+/// Databases in an instance.
+namespace sql
+
+@derive(std.Eq, std.Show)
+pub struct Database {
+    pub name: str,
+    /// Such as `UTF8` for PostgreSQL or `utf8mb4` for MySQL. The instance's usual one if empty.
+    pub charset: str = "",
+    /// Such as `en_US.UTF8` for PostgreSQL. The instance's usual one if empty.
+    pub collation: str = "",
+}
+
+/// The databases of one instance.
+pub struct Databases { priv client: view Client, priv instance: str }
+
+pub fn Client.databases(c: Client, instance: str) -> Databases from { c } { Databases { client: c, instance: instance.clone() } }
+
+pub fn Databases.insert(v: Databases, database: Database) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if database.name.len() == 0 { fail invalid("the database needs a name") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", database.name)
+    auth.internal.put_text(mut f, "charset", database.charset)
+    auth.internal.put_text(mut f, "collation", database.collation)
+    change(v.client, .Post, "${instance_path(v.client, v.instance)?}/databases", auth.internal.done(f))?
+}
+
+pub fn Databases.get(v: Databases, name: str) -> Database needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { database_from(from_json<DatabaseJson>(read(v.client, database_path(v, name)?)?)?) }
+
+/// All of them, with those that belong to the system.
+pub fn Databases.list(v: Databases) -> Vec<Database> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Database> = []
+    for j in from_json<DatabaseList>(read(v.client, "${instance_path(v.client, v.instance)?}/databases")?)?.items { out.push(database_from(j)) }
+    out
+}
+
+/// Deletes a database with everything in it.
+pub fn Databases.delete(v: Databases, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.client, .Delete, database_path(v, name)?)? }
+
+priv fn database_path(v: Databases, name: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(name, "database")?
+    "${instance_path(v.client, v.instance)?}/databases/$name"
+}
+
+priv fn database_from(j: DatabaseJson) -> Database { Database { name: j.name.clone(), charset: j.charset.clone(), collation: j.collation.clone() } }
+
+@derive(std.Json)
+priv struct DatabaseList { items: Vec<DatabaseJson> = [] }
+
+@derive(std.Json)
+priv struct DatabaseJson { name: str = "", charset: str = "", collation: str = "" }

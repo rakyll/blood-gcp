@@ -1,0 +1,200 @@
+{
+ "tests": [
+  {
+   "name": "Basic Test",
+   "chunks": [
+    "Cl0KWwoICgJmMRICCAEKCAoCZjISAggGCggKAmYzEgIIAgoICgJmNBICCAMKCAoCZjUSAggHCgwKAmY2EgYICBICCAYKGQoCZjcSEwgIEg8ICRoLCgkKA2Y3MRICCAYSAiABEgUaA2FiYxIFGgMxMDASCRGamZmZmZnxPxIGGgRZV0pqEhsyGQoFGgNhYmMKBRoDZGVmCgIIAAoFGgNnaGkSIzIhCgkyBwoFGgNhYmMKCTIHCgUaA2RlZgoJMgcKBRoDZ2hp"
+   ],
+   "rows": [
+    "CgIgAQoFGgNhYmMKBRoDMTAwCgkRmpmZmZmZ8T8KBhoEWVdKagobMhkKBRoDYWJjCgUaA2RlZgoCCAAKBRoDZ2hpCiMyIQoJMgcKBRoDYWJjCgkyBwoFGgNkZWYKCTIHCgUaA2doaQ=="
+   ]
+  },
+  {
+   "name": "String Chunking Test",
+   "chunks": [
+    "CgwKCgoICgJmMRICCAYSBRoDYWJjGAE=",
+    "EgUaA2RlZhgB",
+    "EgUaA2doaQ=="
+   ],
+   "rows": [
+    "CgsaCWFiY2RlZmdoaQ=="
+   ]
+  },
+  {
+   "name": "String Array Chunking Test",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggGEg4yDAoFGgNhYmMKAxoBZBgB",
+    "Eg4yDAoEGgJlZgoEGgJnaBgB",
+    "Eg4yDAoDGgFpCgUaA2prbA=="
+   ],
+   "rows": [
+    "Ch4yHAoFGgNhYmMKBRoDZGVmCgUaA2doaQoFGgNqa2w="
+   ]
+  },
+  {
+   "name": "String Array Chunking Test With Nulls",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggGEhAyDgoFGgNhYmMKBRoDZGVmGAE=",
+    "Eg0yCwoCCAAKBRoDZ2hpGAE=",
+    "Eg0yCwoCCAAKBRoDamts"
+   ],
+   "rows": [
+    "CiYyJAoFGgNhYmMKBRoDZGVmCgIIAAoFGgNnaGkKAggACgUaA2prbA=="
+   ]
+  },
+  {
+   "name": "String Array Chunking Test With Empty Strings",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggGEhAyDgoFGgNhYmMKBRoDZGVmGAE=",
+    "Eg0yCwoCGgAKBRoDZ2hpGAE=",
+    "Eg0yCwoCGgAKBRoDamts"
+   ],
+   "rows": [
+    "Ch4yHAoFGgNhYmMKBRoDZGVmCgUaA2doaQoFGgNqa2w="
+   ]
+  },
+  {
+   "name": "String Array Chunking Test With One Large String",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggGEgkyBwoFGgNhYmMYAQ==",
+    "EgkyBwoFGgNkZWYYAQ==",
+    "EgkyBwoFGgNnaGk="
+   ],
+   "rows": [
+    "Cg8yDQoLGglhYmNkZWZnaGk="
+   ]
+  },
+  {
+   "name": "JSON Array Chunking Test",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggLEhoyGAoEGgJ7fQoQGg57ImNvbG9yIjoicmVkIhgB",
+    "EhYyFAoSGhAsInZhbHVlIjoiI2YwMCJ9"
+   ],
+   "rows": [
+    "CioyKAoEGgJ7fQogGh57ImNvbG9yIjoicmVkIiwidmFsdWUiOiIjZjAwIn0="
+   ]
+  },
+  {
+   "name": "INT64 Array Chunking Test",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggCEgwyCgoDGgExCgMaATIYAQ==",
+    "EgwyCgoDGgEzCgMaATQYAQ==",
+    "Eg8yDQoCGgAKAggACgMaATU="
+   ],
+   "rows": [
+    "ChsyGQoDGgExCgQaAjIzCgMaATQKAggACgMaATU="
+   ]
+  },
+  {
+   "name": "FLOAT64 Array Chunking Test",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggDEhgyFgoJEQAAAAAAAPA/CgkRAAAAAAAAAEAYAQ==",
+    "EiIyIAoKGghJbmZpbml0eQoLGgktSW5maW5pdHkKBRoDTmFOGAE=",
+    "EhUyEwoCGgAKAggACgkRAAAAAAAACEA="
+   ],
+   "rows": [
+    "CkcyRQoJEQAAAAAAAPA/CgkRAAAAAAAAAEAKChoISW5maW5pdHkKCxoJLUluZmluaXR5CgUaA05hTgoCCAAKCREAAAAAAAAIQA=="
+   ]
+  },
+  {
+   "name": "NUMERIC Array Chunking Test",
+   "chunks": [
+    "ChAKDgoMCgJmMRIGCAgSAggKEg8yDQoFGgMxLjEKBBoCMi4YAQ==",
+    "Eg4yDAoDGgEzCgUaAzQuMBgB",
+    "EhEyDwoCGgAKAggACgUaAzUuNQ=="
+   ],
+   "rows": [
+    "CiIyIAoFGgMxLjEKBRoDMi4zCgUaAzQuMAoCCAAKBRoDNS41"
+   ]
+  },
+  {
+   "name": "Struct Array Chunking Test",
+   "chunks": [
+    "CigKJgokCgJmMRIeCAgSGggJGhYKCQoDZjExEgIIBgoJCgNmMTISAggGEhQyEgoQMg4KBRoDYWJjCgUaA2RlZhgB",
+    "Eh8yHQoJMgcKBRoDZ2hpChAyDgoFGgMxMjMKBRoDNDU2GAE=",
+    "EgoyCAoGMgQKAhoA"
+   ],
+   "rows": [
+    "CikyJwoTMhEKBRoDYWJjCggaBmRlZmdoaQoQMg4KBRoDMTIzCgUaAzQ1Ng=="
+   ]
+  },
+  {
+   "name": "Nested Struct Array Test",
+   "chunks": [
+    "Ci4KLAoqCgJmMRIkCAgSIAgJGhwKGgoDZjExEhMICBIPCAkaCwoJCgNmMTISAggGEhUyEwoRMg8KDTILCgkyBwoFGgNhYmM="
+   ],
+   "rows": [
+    "ChUyEwoRMg8KDTILCgkyBwoFGgNhYmM="
+   ]
+  },
+  {
+   "name": "Nested Struct Array Chunking Test",
+   "chunks": [
+    "Ci4KLAoqCgJmMRIkCAgSIAgJGhwKGgoDZjExEhMICBIPCAkaCwoJCgNmMTISAggGEhQyEgoQMg4KDDIKCggyBgoEGgJhYhgB",
+    "Eh4yHAoaMhgKFjIUCgcyBQoDGgFjCgkyBwoFGgNkZWY="
+   ],
+   "rows": [
+    "CiAyHgocMhoKGDIWCgkyBwoFGgNhYmMKCTIHCgUaA2RlZg=="
+   ]
+  },
+  {
+   "name": "Nested Struct Array Chunking Test With null",
+   "chunks": [
+    "Ci4KLAoqCgJmMRIkCAgSIAgJGhwKGgoDZjExEhMICBIPCAkaCwoJCgNmMTISAggGEhkyFwoVMhMKETIPCgkyBwoFGgNhYmMKAggAGAE=",
+    "EhUyEwoRMg8KDTILCgkyBwoFGgNkZWY="
+   ],
+   "rows": [
+    "CiQyIgogMh4KHDIaCgkyBwoFGgNhYmMKAggACgkyBwoFGgNkZWY="
+   ]
+  },
+  {
+   "name": "Struct Array And String Chunking Test",
+   "chunks": [
+    "CicKJQoICgJmMRICCAYKGQoCZjISEwgIEg8ICRoLCgkKA2YyMRICCAYSAxoBMRILMgkKBzIFCgMaAWEYAQ==",
+    "EgsyCQoHMgUKAxoBYhIDGgEyGAE=",
+    "EgIaABILMgkKBzIFCgMaAWM="
+   ],
+   "rows": [
+    "CgMaATEKDDIKCggyBgoEGgJhYg==",
+    "CgMaATIKCzIJCgcyBQoDGgFj"
+   ]
+  },
+  {
+   "name": "Multiple Row Single Chunk",
+   "chunks": [
+    "ChYKFAoICgJmMRICCAYKCAoCZjISAggCEgUaA2FiYxIDGgExEgUaA2RlZhIDGgEy"
+   ],
+   "rows": [
+    "CgUaA2FiYwoDGgEx",
+    "CgUaA2RlZgoDGgEy"
+   ]
+  },
+  {
+   "name": "Multiple Row Multiple Chunks",
+   "chunks": [
+    "ChYKFAoICgJmMRICCAYKCAoCZjISAggCEgQaAmFiGAE=",
+    "EgMaAWMSAxoBMRIEGgJkZRgB",
+    "EgMaAWYSAxoBMg=="
+   ],
+   "rows": [
+    "CgUaA2FiYwoDGgEx",
+    "CgUaA2RlZgoDGgEy"
+   ]
+  },
+  {
+   "name": "Multiple Row Chunks/Non Chunks Interleaved",
+   "chunks": [
+    "CgwKCgoICgJmMRICCAYSAxoBYRgB",
+    "EgMaAWISAxoBYw==",
+    "EgMaAWQSAxoBZRgB",
+    "EgMaAWY="
+   ],
+   "rows": [
+    "CgQaAmFi",
+    "CgMaAWM=",
+    "CgMaAWQ=",
+    "CgQaAmVm"
+   ]
+  }
+ ]
+}

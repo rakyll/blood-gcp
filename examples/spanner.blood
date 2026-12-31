@@ -1,0 +1,57 @@
+/// Creates a database, moves money between two accounts in it, and deletes it.
+///
+/// Run it as `spanner PROJECT INSTANCE`, with an instance that exists. To run it for free,
+/// start Google's emulator (https://github.com/GoogleCloudPlatform/cloud-spanner-emulator)
+/// and set `SPANNER_EMULATOR_HOST` to its gRPC address. Otherwise it uses, and Google charges for,
+/// the instance you name.
+namespace examples.spanner
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else { return usage() }
+        let .Some(instance) = std.sys.Env.arg(1) else { return usage() }
+        try {
+            let admin = spanner.DatabaseAdminClient.new()?
+            defer spanner.DatabaseAdminClient.close(move admin)
+            let parent: str = "projects/$project/instances/$instance"
+            let db: str = "$parent/databases/blood-example"
+            admin.create_database(parent, "blood-example", ["CREATE TABLE Accounts (Name STRING(MAX), Balance INT64) PRIMARY KEY (Name)"])?
+            defer { try { admin.drop_database(db)? } catch { err => std.sys.Stdio.eprintln("could not delete the database: ${err.message}") } }
+
+            let client = spanner.Client.new(project, instance, "blood-example")?
+            defer spanner.Client.close(move client)
+            let columns: Vec<str> = ["Name", "Balance"]
+            client.apply([
+                spanner.insert("Accounts", columns.view_of(), [.String("Ada"), .Int64(100)]),
+                spanner.insert("Accounts", columns.view_of(), [.String("Bob"), .Int64(20)]),
+            ])?
+
+            client.read_write_transaction { tx => try {
+                let .Some(row) = tx.read_row("Accounts", [.String("Ada")], ["Balance"])? else { fail grpc.Status.not_found("no Ada") }
+                let balance: i64 = row.column(0)?
+                if balance < 30 { fail grpc.Status.failed_precondition("Ada cannot afford it") }
+                let _ = tx.batch_update([
+                    spanner.new_statement("UPDATE Accounts SET Balance = Balance - 30 WHERE Name = 'Ada'"),
+                    spanner.new_statement("UPDATE Accounts SET Balance = Balance + 30 WHERE Name = 'Bob'"),
+                ])?
+            } }?
+
+            let rows = client.single().query(spanner.Statement {
+                sql: "SELECT Name, Balance FROM Accounts WHERE Balance >= @least ORDER BY Name",
+                params: [("least", .Int64(1))],
+            })?
+            while rows.next()? is .Some(row) {
+                std.sys.Stdio.eprintln("${row.column_by_name<str>("Name")?} has ${row.column_by_name<i64>("Balance")?}")
+            }
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: spanner PROJECT INSTANCE")
+    2
+}

@@ -1,0 +1,186 @@
+/// The BigQuery client against an emulator (https://github.com/goccy/bigquery-emulator; Google has
+/// none) behind a proxy that misbehaves, described in the BigQuery test server's `main.go`. Run
+/// with `./test.sh`, which starts both; without them these tests are skipped.
+namespace gcp_tests
+
+priv fn bigquery_at(address: str) -> bigquery.Client
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BIGQUERY_EMULATOR_HOST", address.clone())])?) } { bigquery.Client.new("p")? }
+}
+
+/// An empty dataset, whatever an earlier run left behind.
+priv fn fresh_dataset(client: bigquery.Client, id: str)
+    needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let _ = try client.dataset(id).delete(true)
+    client.dataset(id).create()?
+}
+
+priv fn first_i64s(move rows: bigquery.RowIterator) -> Vec<i64>
+    needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<i64> = []
+    while rows.next()? is .Some(row) { out.push(row.column(0)?) }
+    out
+}
+
+test "BigQuery datasets and tables can be created, changed, listed and deleted" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGQUERY") else { return }
+        let client = bigquery_at(address)?
+        defer bigquery.Client.close(move client)
+        let ds = client.dataset("bq_admin")
+        let _ = try ds.delete(true)
+        ds.create(bigquery.DatasetMetadata { description: "a \"test\"", labels: [("b", "2"), ("a", "1")] })?
+        assert ds.metadata()?.labels == [("a", "1"), ("b", "2")]
+        assert code_of(try ds.create()) is .Some(.AlreadyExists)
+        assert ds.update(bigquery.MetadataToUpdate { description: .Some("new") })?.description == "new"
+        assert client.datasets()?.contains("bq_admin")
+
+        let schema: Vec<bigquery.FieldSchema> = [
+            bigquery.FieldSchema { name: "id", type: "INT64", required: true },
+            bigquery.FieldSchema { name: "tags", type: "STRING", repeated: true },
+            bigquery.FieldSchema { name: "place", type: "STRUCT", fields: [bigquery.FieldSchema { name: "city", type: "STRING" }] },
+        ]
+        let tbl = ds.table("t")
+        tbl.create(bigquery.TableMetadata { schema: schema.clone(), description: "d" })?
+        assert code_of(try tbl.create(bigquery.TableMetadata { schema: schema.clone() })) is .Some(.AlreadyExists)
+        let found = tbl.metadata()?
+        assert found.schema == schema && found.type == "TABLE" && found.created is .Some(_) && tbl.sql_name() == "`p.bq_admin.t`"
+        assert tbl.update(bigquery.MetadataToUpdate { friendly_name: .Some("nice") })?.friendly_name == "nice"
+        assert ds.tables()? == ["t"]
+        assert code_of(try ds.delete()) is .Some(.FailedPrecondition)
+        tbl.delete()?
+        assert code_of(try tbl.metadata()) is .Some(.NotFound)
+        ds.delete()?
+        assert code_of(try ds.metadata()) is .Some(.NotFound)
+        assert code_of(try client.dataset("../x").metadata()) is .Some(.InvalidArgument)
+    }
+}
+
+test "BigQuery values of every type can be asked for and passed in" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGQUERY") else { return }
+        let client = bigquery_at(address)?
+        defer bigquery.Client.close(move client)
+        let values: Vec<bigquery.Value> = [
+            .Bool(true), .Int64(std.i64.MIN), .Float64(-0.5), .String("héllo\n\"quoted\" 日本"), .Bytes([0u8, 255u8]),
+            .Timestamp(std.time.parse_rfc3339("2020-01-02T03:04:05.123456Z")?), .Date(std.time.parse_date("1999-12-31")?), .Datetime("2020-01-02T03:04:05"), .Time("03:04:05"),
+            .Numeric("-12.5"), .Array([.Int64(1), .Int64(2)]), .Array([.String("a"), .String("")]),
+        ]
+        let q = client.query("")
+        let names: Vec<str> = []
+        for i in 0..values.len() {
+            q.parameters.push(bigquery.QueryParameter { name: "p$i", value: values[i].clone() })
+            // The emulator takes parameters of these types for strings, or for another type.
+            let sent: str = match values[i] {
+                .Bytes(_) => "FROM_BASE64(@p$i)",
+                .Date(_) => "CAST(@p$i AS DATE)",
+                .Datetime(_) => "CAST(@p$i AS DATETIME)",
+                .Time(_) => "CAST(@p$i AS TIME)",
+                .Numeric(_) => "CAST(@p$i AS NUMERIC)",
+                .Array(items) if items[0] is .Int64(_) => "ARRAY(SELECT CAST(x AS INT64) FROM UNNEST(@p$i) AS x)",
+                _ => "@p$i",
+            }
+            names.push("$sent AS c$i")
+        }
+        q.parameters.push(bigquery.QueryParameter { name: "none", value: .Null, kind: "INT64" })
+        q.parameters.push(bigquery.QueryParameter { name: "empty", value: .Array([]), kind: "ARRAY<INT64>" })
+        q.sql = "SELECT "
+        for n in names { q.sql.push(n); q.sql.push(", ") }
+        q.sql.push("CAST(@none AS INT64) AS none, ARRAY_LENGTH(@empty) AS empty, STRUCT(1 AS a, 'x' AS b, [STRUCT(2 AS c)] AS d) AS s")
+        let rows = q.read()?
+        let .Some(row) = rows.next()? else { fail grpc.Status.not_found("row") }
+        for i in 0..values.len() { assert row.values[i] == values[i] }
+        assert row.column_by_name<Option<i64>>("none")? is .None && row.column_by_name<i64>("empty")? == 0
+        assert row.column_by_name<bigquery.Value>("s")? == .Struct([("a", .Int64(1)), ("b", .String("x")), ("d", .Array([.Struct([("c", .Int64(2))])]))])
+        assert row.column<Vec<i64>>(10)? == [1, 2] && row.column<Vec<u8>>(4)? == [0u8, 255u8]
+        assert (try row.column<i64>(0)) is .Err(_) && rows.next()? is .None && rows.next()? is .None
+
+        q.parameters = [bigquery.QueryParameter { name: "x", value: .Null }]
+        assert code_of(try q.read()) is .Some(.InvalidArgument)
+        assert code_of(try client.query("SELECT nope").read()) is .Some(.InvalidArgument)
+    }
+}
+
+test "BigQuery rows can be inserted, read page by page, and changed" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGQUERY") else { return }
+        let client = bigquery_at(address)?
+        defer bigquery.Client.close(move client)
+        fresh_dataset(client, "bq_rows")?
+        // The emulator can mix up tables of the same name in different datasets.
+        let tbl = client.dataset("bq_rows").table("people")
+        tbl.create(bigquery.TableMetadata { schema: [
+            bigquery.FieldSchema { name: "id", type: "INT64" }, bigquery.FieldSchema { name: "tags", type: "STRING", repeated: true },
+            bigquery.FieldSchema { name: "at", type: "TIMESTAMP" }, bigquery.FieldSchema { name: "place", type: "STRUCT", fields: [bigquery.FieldSchema { name: "city", type: "STRING" }] },
+        ] })?
+        let at: bigquery.Value = .Timestamp(std.time.parse_rfc3339("2020-01-02T03:04:05.123456789Z")?)
+        let rows: Vec<Vec<(str, bigquery.Value)>> = []
+        for i in 0..7 { rows.push([("id", .Int64(i.to_i64())), ("tags", .Array([.String("a"), .String("b$i")])), ("at", at.clone()), ("place", .Struct([("city", .String("Oslo"))]))]) }
+        rows.push([("id", .Int64(7))])
+        tbl.inserter()?.put(rows.view_of())?
+
+        let all = tbl.read()?
+        let ids: Vec<i64> = []
+        while all.next()? is .Some(row) {
+            let id: i64 = row.column_by_name("id")?
+            ids.push(id)
+            if id == 7 { assert row.values == [.Int64(7), .Array([]), .Null, .Null] } else {
+                assert row.column<Vec<str>>(1)? == ["a", "b$id"] && row.values[3] == .Struct([("city", .String("Oslo"))])
+                // BigQuery keeps microseconds.
+                assert row.column<std.time.Timestamp>(2)? == std.time.parse_rfc3339("2020-01-02T03:04:05.123456Z")?
+            }
+        }
+        ids.sort()
+        if ids != [0, 1, 2, 3, 4, 5, 6, 7] || all.total_rows != 8 { fail grpc.Status.internal("read $ids of ${all.total_rows}") }
+
+        let q = client.query("SELECT id FROM people WHERE id >= @least ORDER BY id")
+        q.default_dataset = "bq_rows"
+        q.parameters = [bigquery.QueryParameter { name: "least", value: .Int64(3) }]
+        assert first_i64s(q.read()?)? == [3, 4, 5, 6, 7]
+        let changed = client.query("UPDATE bq_rows.people SET id = id + 10 WHERE id < 2").read()?
+        assert changed.num_dml_affected_rows == .Some(42) && changed.next()? is .None
+        assert first_i64s(client.query("SELECT id FROM bq_rows.people WHERE id > 7 ORDER BY id").read()?)? == [10, 11]
+
+        match (try tbl.inserter()?.put([[("id", .Int64(1))], [("nope", .Int64(1))]])) {
+            .Err(err) => assert err.code is .InvalidArgument && err.message.contains("nope"),
+            _ => assert false,
+        }
+        client.dataset("bq_rows").delete(true)?
+    }
+}
+
+test "BigQuery jobs can be started, watched and read" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGQUERY") else { return }
+        let client = bigquery_at(address)?
+        defer bigquery.Client.close(move client)
+        fresh_dataset(client, "bq_jobs")?
+        let q = client.query("SELECT x FROM UNNEST([3, 1, 2]) AS x ORDER BY x")
+        q.destination = "bq_jobs.out"
+        q.write_disposition = .WriteTruncate
+        let job = q.run()?
+        let status = job.wait()?
+        assert status.state is .Done && status.error is .None && status.ended is .Some(_)
+        assert first_i64s(job.read()?)? == [1, 2, 3]
+        assert first_i64s(client.query("SELECT x FROM bq_jobs.out ORDER BY x").read()?)? == [1, 2, 3]
+        assert first_i64s(q.read()?)? == [1, 2, 3]
+        let again = client.job_from_id(job.job_id())?
+        assert again.status()?.state is .Done
+        again.cancel()?
+
+        let bad = client.query("SELECT nope").run()?
+        assert (try bad.wait()) is .Err(err) && err.message.contains("nope")
+        assert client.query("SELECT 1").dry_run()? >= 0
+        assert (try client.query("SELECT nope").dry_run()) is .Err(_)
+        assert code_of(try client.job_from_id("missing")) is .Some(.NotFound)
+        client.dataset("bq_jobs").delete(true)?
+    }
+}
+
+test "a BigQuery emulator needs an HTTP client that allows it" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let client = bigquery_at("localhost:1")?
+        defer bigquery.Client.close(move client)
+        match (try client.datasets()) { .Err(err) => assert err.code is .FailedPrecondition && err.message.contains("http.Client"), _ => assert false }
+    }
+}

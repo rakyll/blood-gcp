@@ -1,0 +1,282 @@
+/// Creating, changing and deleting topics and subscriptions. Names are short, such as
+/// `my-topic`, or full, such as `projects/P/topics/T` for one in another project.
+namespace pubsub
+
+/// Settings for [[Client.create_topic]].
+@derive(std.Eq, std.Show)
+pub struct TopicConfig {
+    pub labels: Vec<(str, str)> = [],
+    /// Keep every message for this long, from 10 minutes to 31 days, so that any subscription can
+    /// go back to it.
+    pub retention: Option<std.time.Duration> = .None,
+    /// Regions messages may be stored in. If empty, any.
+    pub allowed_persistence_regions: Vec<str> = [],
+    /// A Cloud KMS key to encrypt messages with.
+    pub kms_key_name: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct Topic {
+    /// `projects/P/topics/T`.
+    pub name: str = "",
+    pub config: TopicConfig = TopicConfig {},
+}
+
+/// Where messages go that could not be handled.
+@derive(std.Eq, std.Show)
+pub struct DeadLetterPolicy {
+    /// Pub/Sub's own service account must be allowed to publish to it.
+    pub topic: str,
+    /// From 5 to 100.
+    pub max_delivery_attempts: i32 = 5,
+}
+
+/// How long Google waits before delivering a message again.
+@derive(std.Eq, std.Show)
+pub struct RetryPolicy {
+    pub minimum_backoff: std.time.Duration = std.time.Duration { ns: 10_000_000_000 },
+    pub maximum_backoff: std.time.Duration = std.time.Duration { ns: 600_000_000_000 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct SubscriptionConfig {
+    pub topic: str,
+    /// How long, from 10 to 600 seconds, a message may take to be acknowledged before it is
+    /// delivered again. [[Subscriber.receive]] extends this by itself.
+    pub ack_deadline_s: i32 = 10,
+    pub labels: Vec<(str, str)> = [],
+    /// Only deliver messages that match, such as `attributes.kind = "order"`.
+    pub filter: str = "",
+    /// Deliver messages with the same ordering key in the order they were published.
+    pub enable_message_ordering: bool = false,
+    /// Never deliver a message again once its acknowledgement has arrived.
+    pub enable_exactly_once_delivery: bool = false,
+    pub dead_letter: Option<DeadLetterPolicy> = .None,
+    /// If not set, messages are delivered again at once.
+    pub retry: Option<RetryPolicy> = .None,
+    /// How long to keep messages that are not acknowledged; seven days unless set.
+    pub retention: Option<std.time.Duration> = .None,
+    /// Keep acknowledged messages too, so that [[Client.seek_to_time]] can bring them back.
+    pub retain_acked_messages: bool = false,
+    /// Delete the subscription once it is unused for this long. 31 days unless set, zero for never.
+    pub expiration: Option<std.time.Duration> = .None,
+    /// Have Google send messages to this URL, rather than wait to be asked for them.
+    pub push_endpoint: str = "",
+}
+
+/// Changes for [[Client.update_subscription]]. Anything left as `.None` stays as it is.
+@derive(std.Eq, std.Show)
+pub struct SubscriptionToUpdate {
+    pub ack_deadline_s: Option<i32> = .None,
+    /// Replaces every label.
+    pub labels: Option<Vec<(str, str)>> = .None,
+    pub enable_exactly_once_delivery: Option<bool> = .None,
+    pub dead_letter: Option<DeadLetterPolicy> = .None,
+    pub retry: Option<RetryPolicy> = .None,
+    pub retention: Option<std.time.Duration> = .None,
+    pub retain_acked_messages: Option<bool> = .None,
+    pub expiration: Option<std.time.Duration> = .None,
+    /// Empty to stop pushing.
+    pub push_endpoint: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Subscription {
+    /// `projects/P/subscriptions/S`.
+    pub name: str = "",
+    pub config: SubscriptionConfig,
+    /// The topic can no longer deliver to it.
+    pub detached: bool = false,
+}
+
+// ---- Topics ------------------------------------------------------------------------------
+
+pub fn Client.create_topic(c: Client, topic: str, config: TopicConfig = TopicConfig {}) -> Topic
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "topics", topic)?
+    let pb = googleapis.pubsub.v1.Topic { name: name.clone(), kms_key_name: config.kms_key_name.clone(), message_retention_duration: duration_to_proto(config.retention) }
+    for l in config.labels { pb.labels.push(googleapis.pubsub.v1.Topic_LabelsEntry { key: l.0.clone(), value: l.1.clone() }) }
+    if config.allowed_persistence_regions.len() > 0 {
+        pb.message_storage_policy = .Some(googleapis.pubsub.v1.MessageStoragePolicy { allowed_persistence_regions: config.allowed_persistence_regions.clone() })
+    }
+    let bytes: Vec<u8> = call(c, "${PUBLISHER}CreateTopic", pb.encode().view_of(), routing("name", name), false)?
+    topic_from_proto(decoded(try googleapis.pubsub.v1.Topic.decode(bytes.view_of(), wire_limits()))?)
+}
+
+pub fn Client.get_topic(c: Client, topic: str) -> Topic
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "topics", topic)?
+    let request = googleapis.pubsub.v1.GetTopicRequest { topic: name.clone() }
+    let bytes: Vec<u8> = call(c, "${PUBLISHER}GetTopic", request.encode().view_of(), routing("topic", name), true)?
+    topic_from_proto(decoded(try googleapis.pubsub.v1.Topic.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// The project's topics.
+pub fn Client.list_topics(c: Client) -> Vec<Topic>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<Topic> = []
+    let request = googleapis.pubsub.v1.ListTopicsRequest { project: "projects/${c.project}", page_size: 1_000 }
+    loop {
+        let bytes: Vec<u8> = call(c, "${PUBLISHER}ListTopics", request.encode().view_of(), routing("project", request.project), true)?
+        let reply = decoded(try googleapis.pubsub.v1.ListTopicsResponse.decode(bytes.view_of(), wire_limits()))?
+        for t in reply.topics { out.push(topic_from_proto(t)) }
+        if reply.next_page_token.len() == 0 { return out }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// Deletes the topic. Its subscriptions stay, but get nothing more.
+pub fn Client.delete_topic(c: Client, topic: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "topics", topic)?
+    let request = googleapis.pubsub.v1.DeleteTopicRequest { topic: name.clone() }
+    let _ = call(c, "${PUBLISHER}DeleteTopic", request.encode().view_of(), routing("topic", name), false)?
+}
+
+// ---- Subscriptions -----------------------------------------------------------------------
+
+/// Creates a subscription, which gets the messages published from now on.
+pub fn Client.create_subscription(c: Client, subscription: str, config: SubscriptionConfig) -> Subscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "subscriptions", subscription)?
+    let pb = googleapis.pubsub.v1.Subscription {
+        name: name.clone(),
+        topic: full_name(c, "topics", config.topic)?,
+        ack_deadline_seconds: config.ack_deadline_s,
+        filter: config.filter.clone(),
+        enable_message_ordering: config.enable_message_ordering,
+        enable_exactly_once_delivery: config.enable_exactly_once_delivery,
+        message_retention_duration: duration_to_proto(config.retention),
+        retain_acked_messages: config.retain_acked_messages,
+        expiration_policy: expiration_to_proto(config.expiration),
+        dead_letter_policy: dead_letter_to_proto(c, config.dead_letter)?,
+        retry_policy: retry_to_proto(config.retry),
+    }
+    set_labels(mut pb, config.labels)
+    if config.push_endpoint.len() > 0 { pb.push_config = .Some(googleapis.pubsub.v1.PushConfig { push_endpoint: config.push_endpoint.clone() }) }
+    let bytes: Vec<u8> = call(c, "${SUBSCRIBER}CreateSubscription", pb.encode().view_of(), routing("name", name), false)?
+    subscription_from_proto(decoded(try googleapis.pubsub.v1.Subscription.decode(bytes.view_of(), wire_limits()))?)
+}
+
+pub fn Client.get_subscription(c: Client, subscription: str) -> Subscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "subscriptions", subscription)?
+    let request = googleapis.pubsub.v1.GetSubscriptionRequest { subscription: name.clone() }
+    let bytes: Vec<u8> = call(c, "${SUBSCRIBER}GetSubscription", request.encode().view_of(), routing("subscription", name), true)?
+    subscription_from_proto(decoded(try googleapis.pubsub.v1.Subscription.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// Changes some settings and returns them all.
+pub fn Client.update_subscription(c: Client, subscription: str, changes: SubscriptionToUpdate) -> Subscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "subscriptions", subscription)?
+    let pb = googleapis.pubsub.v1.Subscription { name: name.clone() }
+    let paths: Vec<str> = []
+    if changes.ack_deadline_s is .Some(x) { pb.ack_deadline_seconds = x; paths.push("ack_deadline_seconds") }
+    if changes.labels is .Some(x) { set_labels(mut pb, x); paths.push("labels") }
+    if changes.enable_exactly_once_delivery is .Some(x) { pb.enable_exactly_once_delivery = x; paths.push("enable_exactly_once_delivery") }
+    if changes.dead_letter is .Some(_) { pb.dead_letter_policy = dead_letter_to_proto(c, changes.dead_letter)?; paths.push("dead_letter_policy") }
+    if changes.retry is .Some(_) { pb.retry_policy = retry_to_proto(changes.retry); paths.push("retry_policy") }
+    if changes.retention is .Some(_) { pb.message_retention_duration = duration_to_proto(changes.retention); paths.push("message_retention_duration") }
+    if changes.retain_acked_messages is .Some(x) { pb.retain_acked_messages = x; paths.push("retain_acked_messages") }
+    if changes.expiration is .Some(_) { pb.expiration_policy = expiration_to_proto(changes.expiration); paths.push("expiration_policy") }
+    if changes.push_endpoint is .Some(x) { pb.push_config = .Some(googleapis.pubsub.v1.PushConfig { push_endpoint: x.clone() }); paths.push("push_config") }
+    if paths.len() == 0 { return c.get_subscription(subscription)? }
+    let request = googleapis.pubsub.v1.UpdateSubscriptionRequest { subscription: .Some(pb), update_mask: .Some(googleapis.protobuf.FieldMask { paths }) }
+    let bytes: Vec<u8> = call(c, "${SUBSCRIBER}UpdateSubscription", request.encode().view_of(), routing("subscription.name", name), false)?
+    subscription_from_proto(decoded(try googleapis.pubsub.v1.Subscription.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// The project's subscriptions.
+pub fn Client.list_subscriptions(c: Client) -> Vec<Subscription>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<Subscription> = []
+    let request = googleapis.pubsub.v1.ListSubscriptionsRequest { project: "projects/${c.project}", page_size: 1_000 }
+    loop {
+        let bytes: Vec<u8> = call(c, "${SUBSCRIBER}ListSubscriptions", request.encode().view_of(), routing("project", request.project), true)?
+        let reply = decoded(try googleapis.pubsub.v1.ListSubscriptionsResponse.decode(bytes.view_of(), wire_limits()))?
+        for s in reply.subscriptions { out.push(subscription_from_proto(s)) }
+        if reply.next_page_token.len() == 0 { return out }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// Deletes the subscription, with any messages still waiting in it.
+pub fn Client.delete_subscription(c: Client, subscription: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "subscriptions", subscription)?
+    let request = googleapis.pubsub.v1.DeleteSubscriptionRequest { subscription: name.clone() }
+    let _ = call(c, "${SUBSCRIBER}DeleteSubscription", request.encode().view_of(), routing("subscription", name), false)?
+}
+
+/// Marks every message published before `time` as acknowledged, and every later one that is still
+/// kept as not.
+pub fn Client.seek_to_time(c: Client, subscription: str, time: std.time.Timestamp)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(c, "subscriptions", subscription)?
+    let request = googleapis.pubsub.v1.SeekRequest { subscription: name.clone(), target: .Some(.Time(time_to_proto(time))) }
+    let _ = call(c, "${SUBSCRIBER}Seek", request.encode().view_of(), routing("subscription", name), true)?
+}
+
+// ---- Conversions -------------------------------------------------------------------------
+
+priv fn topic_from_proto(pb: googleapis.pubsub.v1.Topic) -> Topic {
+    let config = TopicConfig { retention: duration_from_proto(pb.message_retention_duration), kms_key_name: pb.kms_key_name.clone() }
+    for l in pb.labels { config.labels.push((l.key.clone(), l.value.clone())) }
+    config.labels.sort()
+    if pb.message_storage_policy is .Some(p) { config.allowed_persistence_regions = p.allowed_persistence_regions.clone() }
+    Topic { name: pb.name.clone(), config }
+}
+
+priv fn set_labels(mut pb: googleapis.pubsub.v1.Subscription, labels: [(str, str)]) {
+    for l in labels { pb.labels.push(googleapis.pubsub.v1.Subscription_LabelsEntry { key: l.0.clone(), value: l.1.clone() }) }
+}
+
+priv fn expiration_to_proto(d: Option<std.time.Duration>) -> Option<googleapis.pubsub.v1.ExpirationPolicy> {
+    let .Some(x) = d else { return .None }
+    .Some(googleapis.pubsub.v1.ExpirationPolicy { ttl: if x.ns == 0 { .None } else { duration_to_proto(d) } })
+}
+
+priv fn dead_letter_to_proto(c: Client, d: Option<DeadLetterPolicy>) -> Option<googleapis.pubsub.v1.DeadLetterPolicy> fails { grpc.Status } {
+    let .Some(x) = d else { return .None }
+    .Some(googleapis.pubsub.v1.DeadLetterPolicy { dead_letter_topic: full_name(c, "topics", x.topic)?, max_delivery_attempts: x.max_delivery_attempts })
+}
+
+priv fn retry_to_proto(r: Option<RetryPolicy>) -> Option<googleapis.pubsub.v1.RetryPolicy> {
+    let .Some(x) = r else { return .None }
+    .Some(googleapis.pubsub.v1.RetryPolicy { minimum_backoff: duration_to_proto(.Some(x.minimum_backoff)), maximum_backoff: duration_to_proto(.Some(x.maximum_backoff)) })
+}
+
+priv fn subscription_from_proto(pb: googleapis.pubsub.v1.Subscription) -> Subscription {
+    let config = SubscriptionConfig {
+        topic: pb.topic.clone(),
+        ack_deadline_s: pb.ack_deadline_seconds,
+        filter: pb.filter.clone(),
+        enable_message_ordering: pb.enable_message_ordering,
+        enable_exactly_once_delivery: pb.enable_exactly_once_delivery,
+        retention: duration_from_proto(pb.message_retention_duration),
+        retain_acked_messages: pb.retain_acked_messages,
+    }
+    for l in pb.labels { config.labels.push((l.key.clone(), l.value.clone())) }
+    config.labels.sort()
+    if pb.push_config is .Some(p) { config.push_endpoint = p.push_endpoint.clone() }
+    if pb.expiration_policy is .Some(e) { config.expiration = .Some(duration_from_proto(e.ttl) ?? std.time.Duration { ns: 0 }) }
+    if pb.dead_letter_policy is .Some(d) { config.dead_letter = .Some(DeadLetterPolicy { topic: d.dead_letter_topic.clone(), max_delivery_attempts: d.max_delivery_attempts }) }
+    if pb.retry_policy is .Some(r) {
+        let policy = RetryPolicy {}
+        if duration_from_proto(r.minimum_backoff) is .Some(x) { policy.minimum_backoff = x }
+        if duration_from_proto(r.maximum_backoff) is .Some(x) { policy.maximum_backoff = x }
+        config.retry = .Some(policy)
+    }
+    Subscription { name: pb.name.clone(), config, detached: pb.detached }
+}

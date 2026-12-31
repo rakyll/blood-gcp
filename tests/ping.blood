@@ -1,0 +1,23 @@
+/// Calls three Google Cloud APIs without auth, to show the connection works. Google
+/// refuses each call, and the refusal arrives as a proper gRPC status. Costs nothing.
+namespace gcp_tests.ping
+
+priv const CALLS: Vec<(str, str)> = [
+    ("bigtable.googleapis.com", "/google.bigtable.v2.Bigtable/PingAndWarm"),
+    ("spanner.googleapis.com", "/google.spanner.v1.Spanner/CreateSession"),
+    ("storage.googleapis.com", "/google.storage.v2.Storage/GetObject"),
+]
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        for (host, path) in CALLS {
+            try {
+                let conn = auth.internal.Conn.new(auth.internal.Endpoint.google(host)?, auth.Credentials.anonymous())?
+                defer auth.internal.Conn.close(move conn)
+                let reply: Vec<u8> = conn.unary(path, [])?
+                std.sys.Stdio.eprintln("$host: OK, ${reply.len()} bytes")
+            } catch { status => std.sys.Stdio.eprintln("$host: ${status.code}: ${status.message}") }
+        }
+    }
+    0
+}

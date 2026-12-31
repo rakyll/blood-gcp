@@ -1,0 +1,65 @@
+/// Tests that need no server.
+namespace spanner
+
+@derive(std.Json)
+priv struct AcceptanceFile { tests: Vec<AcceptanceTest> }
+
+@derive(std.Json)
+priv struct AcceptanceTest { name: str, chunks: Vec<str>, rows: Vec<str> }
+
+test "rows are assembled as Google's acceptance tests expect" {
+    // Taken from google-cloud-go by testserver/spannerfixture.
+    provide { std.sys.Host } {
+        let file = std.json.decode<AcceptanceFile>(std.sys.Fs.read_text("spanner/testdata/streaming_read.json")?)?
+        assert file.tests.len() == 18
+        for t in file.tests {
+            let got: Vec<googleapis.protobuf.ListValue> = []
+            let parts = Assembler {}
+            for chunk in t.chunks {
+                let set = googleapis.spanner.v1.PartialResultSet.decode(std.enc.base64_decode_vec(chunk, .Standard)?.view_of(), wire_limits())?
+                for cells in assemble(mut parts, set)? { got.push(googleapis.protobuf.ListValue { values: cells.clone() }) }
+            }
+            assembled(parts)?
+            let want: Vec<googleapis.protobuf.ListValue> = []
+            for row in t.rows { want.push(googleapis.protobuf.ListValue.decode(std.enc.base64_decode_vec(row, .Standard)?.view_of(), wire_limits())?) }
+            if got != want { std.sys.Stdio.eprintln("failed: ${t.name}\n got $got\nwant $want") }
+            assert got == want
+        }
+    }
+}
+
+test "results that stop within a row are an error" {
+    let fields: Vec<googleapis.spanner.v1.StructType_Field> = [googleapis.spanner.v1.StructType_Field { name: "a", r#type: .Some(googleapis.spanner.v1.Type { code: .Int64 }) }]
+    let meta = googleapis.spanner.v1.ResultSetMetadata { row_type: .Some(googleapis.spanner.v1.StructType { fields }) }
+    let parts = Assembler {}
+    let rows = assemble(mut parts, googleapis.spanner.v1.PartialResultSet { metadata: .Some(meta), values: [pb_value(.StringValue("1"))], chunked_value: true })?
+    assert rows.len() == 0
+    match (try assembled(parts)) { .Err(err) => assert err.code is .Internal, _ => assert false }
+}
+
+test "columns are read as the type asked for" {
+    let day = std.time.parse_date("2020-02-29")?
+    let row = Row { names: ["i", "n", "t", "b", "a", "bs", "same", "same", "d"], values: [
+        .Int64(-5), .Null, .String("x"), .Bytes([1u8, 2u8]), .Array([.Int64(1), .Null]), .Array([.Bytes([7u8]), .Bytes([])]), .Bool(true), .Bool(false), .Date(day),
+    ] }
+    let i: i64 = row.column(0)?
+    assert i == -5 && row.column_by_name<i64>("i")? == -5
+    assert row.column<Option<i64>>(0)? == .Some(-5) && row.column<Option<str>>(1)? is .None
+    assert row.column<Vec<u8>>(3)? == [1u8, 2u8]
+    assert row.column<Vec<Option<i64>>>(4)? == [.Some(1), .None]
+    assert row.column<Vec<Vec<u8>>>(5)? == [[7u8], []]
+    assert row.column<std.time.Date>(8)? == day
+    assert row.column<Value>(1)? is .Null
+    match (try row.column<i64>(1)) { .Err(err) => assert err.message == "column 1 (n): the value is NULL; read it as an Option", _ => assert false }
+    match (try row.column<i64>(2)) { .Err(err) => assert err.message == "column 2 (t): a STRING cannot be read as an i64", _ => assert false }
+    match (try row.column<Vec<i64>>(4)) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+    match (try row.column<bool>(99)) { .Err(err) => assert err.code is .OutOfRange, _ => assert false }
+    match (try row.column_by_name<bool>("same")) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+    match (try row.column_by_name<bool>("none")) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+}
+
+test "a parameter's type is left to the server when the value does not show it" {
+    assert type_of(.Null) is .None && type_of(.Array([.Null])) is .None && type_of(.Array([])) is .None
+    assert type_of(.Array([.Null, .Date(std.time.parse_date("2020-01-01")?)])) is .Some(t) && t.code is .Array
+    assert type_of(.Struct([("a", .Null)])) is .None
+}

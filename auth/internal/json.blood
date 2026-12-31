@@ -1,0 +1,57 @@
+/// Building and reading the JSON of Google's REST services.
+namespace auth.internal
+
+/// Collects the fields of an object, leaving out what is not set.
+pub struct Fields { priv all: Vec<(str, str)> = [] }
+
+/// Starts an object with nothing in it.
+pub fn fields() -> Fields { Fields {} }
+
+pub fn put_text(mut f: Fields, name: str, value: str) { if value.len() > 0 { put(mut f, name, quoted(value)) } }
+
+pub fn put_flag(mut f: Fields, name: str, value: bool) { if value { put(mut f, name, "true") } }
+
+pub fn put_number(mut f: Fields, name: str, value: i64) { if value != 0 { put(mut f, name, "$value") } }
+
+/// Large numbers travel as text.
+pub fn put_large(mut f: Fields, name: str, value: i64) { if value != 0 { put(mut f, name, "\"$value\"") } }
+
+pub fn put_texts(mut f: Fields, name: str, values: Vec<str>) { if values.len() > 0 { put(mut f, name, texts_json(values)) } }
+
+pub fn put_labels(mut f: Fields, name: str, values: Vec<(str, str)>) { if values.len() > 0 { put(mut f, name, labels_json(values)) } }
+
+pub fn put(mut f: Fields, name: str, json: str) { f.all.push((name.clone(), json.clone())) }
+
+pub fn done(f: Fields) -> str { object(f.all.view_of()) }
+
+pub fn texts_json(values: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for v in values { out.push(quoted(v)) }
+    array(out.view_of())
+}
+
+pub fn labels_json(values: Vec<(str, str)>) -> str {
+    let out: Vec<(str, str)> = []
+    for v in values { out.push((v.0.clone(), quoted(v.1))) }
+    object(out.view_of())
+}
+
+pub fn sorted(labels: std.Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in labels.entries() { out.push((k.clone(), v.clone())) }
+    out.sort()
+    out
+}
+
+/// Google names things by address; this leaves only the end, such as `europe-west1-b`.
+pub fn last_part(url: str) -> str {
+    let parts = url.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn time_from(text: str) -> Option<std.time.Timestamp> {
+    if text.len() == 0 { return .None }
+    try { .Some(std.time.parse_rfc3339(text)?) } catch { _ => .None }
+}
+
+pub fn number(text: str) -> i64 { std.text.parse_i64(text) ?? 0 }

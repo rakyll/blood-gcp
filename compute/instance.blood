@@ -1,0 +1,474 @@
+/// Virtual machines.
+namespace compute
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InstanceStatus {
+    /// Something this client does not know.
+    Unknown,
+    /// Resources are being found for it.
+    Provisioning,
+    /// It is about to start.
+    Staging,
+    Running,
+    Stopping,
+    Suspending,
+    Suspended,
+    /// Google is repairing it.
+    Repairing,
+    /// It is stopped, and only its disks and addresses cost money.
+    Terminated,
+}
+
+/// A virtual machine. To create one, `name`, `machine_type` and a boot disk are enough.
+@derive(std.Eq, std.Show)
+pub struct Instance {
+    pub name: str,
+    /// Such as `e2-micro`.
+    pub machine_type: str = "e2-medium",
+    pub description: str = "",
+    /// Exactly one must be the boot disk; see [[boot_disk]].
+    pub disks: Vec<AttachedDisk> = [],
+    /// If empty when creating, one in the network `default`, without an external address.
+    pub network_interfaces: Vec<NetworkInterface> = [],
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+    /// What programs inside can ask for. Some keys mean something, such as `startup-script`, which
+    /// is run at each start, and `ssh-keys`. Sorted by key when read.
+    pub metadata: Vec<(str, str)> = [],
+    /// Network tags, by which firewall rules choose it.
+    pub tags: Vec<str> = [],
+    /// The account programs inside act as. If empty when creating, none.
+    pub service_accounts: Vec<ServiceAccount> = [],
+    pub scheduling: Scheduling = Scheduling {},
+    pub accelerators: Vec<Accelerator> = [],
+    /// It cannot be deleted until this is turned off.
+    pub deletion_protection: bool = false,
+    /// It may send and receive packets for other addresses than its own, as a router does.
+    pub can_ip_forward: bool = false,
+    pub hostname: str = "",
+    /// Such as `Intel Ice Lake`.
+    pub min_cpu_platform: str = "",
+    /// Not settable.
+    pub id: u64 = 0,
+    /// Not settable.
+    pub status: InstanceStatus = .Unknown,
+    /// Not settable. Says more about the status, if there is more to say.
+    pub status_message: str = "",
+    /// Not settable. Such as `europe-west1-b`.
+    pub zone: str = "",
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+    /// Not settable.
+    pub last_started: Option<std.time.Timestamp> = .None,
+    /// Not settable.
+    pub last_stopped: Option<std.time.Timestamp> = .None,
+}
+
+/// A disk in a machine. Either an existing one, by its `source`, or a new one, by `initialize`.
+@derive(std.Eq, std.Show)
+pub struct AttachedDisk {
+    /// The disk's name, if it is in the same zone, or its full name.
+    pub source: str = "",
+    /// A disk to create together with the machine. Only for [[Instances.insert]].
+    pub initialize: Option<NewDisk> = .None,
+    pub boot: bool = false,
+    /// Delete it together with the machine.
+    pub auto_delete: bool = false,
+    pub read_only: bool = false,
+    /// Local, very fast, and lost when the machine stops. Set `initialize` with the type `local-ssd`.
+    pub scratch: bool = false,
+    /// What Linux calls it, under `/dev/disk/by-id/google-`. Google picks a name if empty.
+    pub device_name: str = "",
+    /// Not settable.
+    pub size_gb: i64 = 0,
+}
+
+/// A disk to create together with a machine.
+@derive(std.Eq, std.Show)
+pub struct NewDisk {
+    /// Such as `projects/debian-cloud/global/images/family/debian-12`, for the newest of a family.
+    pub source_image: str = "",
+    /// A snapshot's name, instead of an image.
+    pub source_snapshot: str = "",
+    /// If zero, as large as the image.
+    pub size_gb: i64 = 0,
+    /// Such as `pd-balanced`, `pd-ssd` or `hyperdisk-balanced`. Google picks one if empty.
+    pub type: str = "",
+    /// If empty, for a boot disk, the machine's.
+    pub name: str = "",
+    pub labels: Vec<(str, str)> = [],
+}
+
+/// A new boot disk from `image`, deleted together with the machine. `size_gb` can be more than the
+/// image needs.
+pub fn boot_disk(image: str, size_gb: i64 = 0) -> AttachedDisk {
+    AttachedDisk { boot: true, auto_delete: true, initialize: .Some(NewDisk { source_image: image.clone(), size_gb }) }
+}
+
+@derive(std.Eq, std.Show)
+pub struct NetworkInterface {
+    /// Its name or full name. If this and `subnetwork` are empty when creating, `default`.
+    pub network: str = "",
+    /// Its full name, such as `regions/europe-west1/subnetworks/main`.
+    pub subnetwork: str = "",
+    /// The address inside the network. Google picks one if empty.
+    pub network_ip: str = "",
+    /// How it is reached from outside the network. If empty, it is not, and cannot reach the
+    /// internet by itself either. `[compute.AccessConfig {}]` gives it a temporary address.
+    pub access_configs: Vec<AccessConfig> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct AccessConfig {
+    /// The external address. To keep one, reserve it with [[Client.addresses]]. If empty when
+    /// creating, Google picks one, which changes when the machine is stopped and started.
+    pub nat_ip: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct ServiceAccount {
+    /// Or `default`.
+    pub email: str,
+    /// What its tokens may be used for. Its roles limit it further.
+    pub scopes: Vec<str> = [auth.SCOPE_CLOUD_PLATFORM],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Scheduling {
+    /// Much cheaper, but Google may stop it at any time.
+    pub spot: bool = false,
+    /// Delete a spot machine, or one whose `max_run_duration` is up, rather than stop it.
+    pub delete_on_termination: bool = false,
+    /// Stop it after this long.
+    pub max_run_duration: Option<std.time.Duration> = .None,
+    /// Stop it when Google needs to work on the hardware, rather than move it while it runs.
+    /// Machines with accelerators need this, and spot ones always have it.
+    pub terminate_on_maintenance: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Accelerator {
+    /// Such as `nvidia-tesla-t4`.
+    pub type: str,
+    pub count: u32 = 1,
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// The machines of one zone.
+pub struct Instances { priv at: Place }
+
+/// The machines in `zone`, such as `europe-west1-b`.
+pub fn Client.instances(c: Client, zone: str) -> Instances from { c } { Instances { at: place(c, "zones/$zone", "instances") } }
+
+/// Creates a machine and starts it.
+pub fn Instances.insert(v: Instances, instance: Instance) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(instance.name, "machine")?
+    change(v.at.client, .Post, path_of(v.at)?, instance_json(instance, v.at.scope))?
+}
+
+pub fn Instances.get(v: Instances, name: str) -> Instance needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { instance_from(fetch<InstanceJson>(v.at, name)?) }
+
+/// The zone's machines that match, such as `labels.env=prod AND status=RUNNING`, or all.
+pub fn Instances.list(v: Instances, filter: str = "") -> Vec<Instance> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Instance> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<InstanceList>(text)?.items { out.push(instance_from(j)) }
+    }
+    out
+}
+
+/// The machines of every zone.
+pub fn Client.aggregated_instances(c: Client, filter: str = "") -> Vec<Instance> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Instance> = []
+    for text in pages(c, "projects/${c.project}/aggregated/instances", filter)? {
+        let page = from_json<InstanceMap>(text)?
+        for (_, scope) in page.items.entries() { for j in scope.instances { out.push(instance_from(j)) } }
+    }
+    out
+}
+
+/// Deletes a machine, and the disks with `auto_delete`.
+pub fn Instances.delete(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.at.client, .Delete, item_path(v.at, name)?, "")? }
+
+/// Starts a stopped machine.
+pub fn Instances.start(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "start")? }
+
+/// Shuts a machine down. Its disks stay, and still cost money.
+pub fn Instances.stop(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "stop")? }
+
+/// Restarts a machine at once, as if by its reset button. Programs inside get no warning.
+pub fn Instances.reset(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "reset")? }
+
+/// Stops a machine but keeps its memory, for up to 60 days.
+pub fn Instances.suspend(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "suspend")? }
+
+/// Lets a suspended machine go on.
+pub fn Instances.resume(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "resume")? }
+
+/// Replaces all labels. Like the next two, fails with `.FailedPrecondition` if someone else changes
+/// them at the same moment.
+pub fn Instances.set_labels(v: Instances, name: str, labels: Vec<(str, str)>) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let now: InstanceJson = fetch<InstanceJson>(v.at, name)?
+    act(v, name, "setLabels", auth.internal.object([("labels", auth.internal.labels_json(labels)), ("labelFingerprint", auth.internal.quoted(now.labelFingerprint))]))?
+}
+
+/// Replaces all metadata.
+pub fn Instances.set_metadata(v: Instances, name: str, metadata: Vec<(str, str)>) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let now: InstanceJson = fetch<InstanceJson>(v.at, name)?
+    let fingerprint: str = if now.metadata is .Some(m) { m.fingerprint.clone() } else { "" }
+    act(v, name, "setMetadata", metadata_json(metadata, fingerprint))?
+}
+
+/// Replaces all network tags.
+pub fn Instances.set_tags(v: Instances, name: str, tags: Vec<str>) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let now: InstanceJson = fetch<InstanceJson>(v.at, name)?
+    let fingerprint: str = if now.tags is .Some(t) { t.fingerprint.clone() } else { "" }
+    act(v, name, "setTags", auth.internal.object([("items", auth.internal.texts_json(tags)), ("fingerprint", auth.internal.quoted(fingerprint))]))?
+}
+
+/// Changes the machine type. The machine must be stopped.
+pub fn Instances.set_machine_type(v: Instances, name: str, machine_type: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    act(v, name, "setMachineType", auth.internal.object([("machineType", auth.internal.quoted(full(machine_type, "${v.at.scope}/machineTypes")))]))?
+}
+
+pub fn Instances.set_deletion_protection(v: Instances, name: str, on: bool) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    act(v, name, "setDeletionProtection", "", [("deletionProtection", "$on")])?
+}
+
+/// Attaches an existing disk, also while the machine runs.
+pub fn Instances.attach_disk(v: Instances, name: str, disk: AttachedDisk) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if disk.source.len() == 0 { fail invalid("only an existing disk can be attached; set its source") }
+    act(v, name, "attachDisk", attached_json(disk, v.at.scope))?
+}
+
+/// Detaches the disk whose `device_name` is given.
+pub fn Instances.detach_disk(v: Instances, name: str, device_name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "detachDisk", "", [("deviceName", device_name.clone())])? }
+
+/// What a machine wrote to its serial port, where Linux reports how it starts.
+@derive(std.Eq, std.Show)
+pub struct SerialPortOutput {
+    pub contents: str,
+    /// Where to go on reading from.
+    pub next: i64,
+}
+
+/// Reads the first serial port from byte `start` on. Only about the last megabyte is kept; `next`
+/// of the reply is where to go on.
+pub fn Instances.serial_port_output(v: Instances, name: str, start: i64 = 0) -> SerialPortOutput needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let text: str = v.at.client.rest.call(.Get, "${item_path(v.at, name)?}/serialPort${auth.internal.query_string([("port", "1"), ("start", "$start")])}", "", true)?
+    let j: SerialJson = from_json<SerialJson>(text)?
+    SerialPortOutput { contents: j.contents.clone(), next: auth.internal.number(j.next) }
+}
+
+priv fn act(v: Instances, name: str, verb: str, body: str = "", params: [(str, str)] = []) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    change(v.at.client, .Post, "${item_path(v.at, name)?}/$verb", body, params)?
+}
+
+// ---- JSON --------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct SerialJson { contents: str = "", next: str = "" }
+
+@derive(std.Json)
+priv struct InstanceList { items: Vec<InstanceJson> = [] }
+
+@derive(std.Json)
+priv struct InstanceMap { items: std.Map<str, InstanceScope> = std.Map.new() }
+
+@derive(std.Json)
+priv struct InstanceScope { instances: Vec<InstanceJson> = [] }
+
+@derive(std.Json)
+priv struct InstanceJson {
+    name: str = "",
+    machineType: str = "",
+    description: str = "",
+    disks: Vec<AttachedJson> = [],
+    networkInterfaces: Vec<InterfaceJson> = [],
+    labels: std.Map<str, str> = std.Map.new(),
+    labelFingerprint: str = "",
+    metadata: Option<MetadataJson> = .None,
+    tags: Option<TagsJson> = .None,
+    serviceAccounts: Vec<AccountJson> = [],
+    scheduling: Option<SchedulingJson> = .None,
+    guestAccelerators: Vec<AcceleratorJson> = [],
+    deletionProtection: bool = false,
+    canIpForward: bool = false,
+    hostname: str = "",
+    minCpuPlatform: str = "",
+    id: str = "",
+    status: str = "",
+    statusMessage: str = "",
+    zone: str = "",
+    creationTimestamp: str = "",
+    lastStartTimestamp: str = "",
+    lastStopTimestamp: str = "",
+}
+
+@derive(std.Json)
+priv struct AttachedJson { source: str = "", boot: bool = false, autoDelete: bool = false, mode: str = "", type: str = "", deviceName: str = "", diskSizeGb: str = "" }
+
+@derive(std.Json)
+priv struct InterfaceJson { network: str = "", subnetwork: str = "", networkIP: str = "", accessConfigs: Vec<AccessJson> = [] }
+
+@derive(std.Json)
+priv struct AccessJson { natIP: str = "" }
+
+@derive(std.Json)
+priv struct MetadataJson { fingerprint: str = "", items: Vec<MetadataItem> = [] }
+
+@derive(std.Json)
+priv struct MetadataItem { key: str = "", value: str = "" }
+
+@derive(std.Json)
+priv struct TagsJson { fingerprint: str = "", items: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct AccountJson { email: str = "", scopes: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct SchedulingJson { provisioningModel: str = "", instanceTerminationAction: str = "", onHostMaintenance: str = "", maxRunDuration: Option<DurationJson> = .None }
+
+@derive(std.Json)
+priv struct DurationJson { seconds: str = "", nanos: i64 = 0 }
+
+@derive(std.Json)
+priv struct AcceleratorJson { acceleratorType: str = "", acceleratorCount: u32 = 0 }
+
+/// `scope` is where the machine is, such as `zones/Z`.
+priv fn instance_json(v: Instance, scope: str) -> str fails { grpc.Status } {
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", v.name)
+    auth.internal.put_text(mut f, "machineType", full(v.machine_type, "$scope/machineTypes"))
+    auth.internal.put_text(mut f, "description", v.description)
+    let disks: Vec<str> = []
+    for d in v.disks { disks.push(attached_json(d, scope)) }
+    auth.internal.put(mut f, "disks", auth.internal.array(disks.view_of()))
+    let interfaces: Vec<str> = []
+    for n in v.network_interfaces { interfaces.push(interface_json(n)) }
+    if interfaces.len() == 0 { interfaces.push(interface_json(NetworkInterface {})) }
+    auth.internal.put(mut f, "networkInterfaces", auth.internal.array(interfaces.view_of()))
+    auth.internal.put_labels(mut f, "labels", v.labels)
+    if v.metadata.len() > 0 { auth.internal.put(mut f, "metadata", metadata_json(v.metadata, "")) }
+    if v.tags.len() > 0 { auth.internal.put(mut f, "tags", auth.internal.object([("items", auth.internal.texts_json(v.tags))])) }
+    let accounts: Vec<str> = []
+    for a in v.service_accounts { accounts.push(auth.internal.object([("email", auth.internal.quoted(a.email)), ("scopes", auth.internal.texts_json(a.scopes))])) }
+    if accounts.len() > 0 { auth.internal.put(mut f, "serviceAccounts", auth.internal.array(accounts.view_of())) }
+    if v.scheduling != (Scheduling {}) { auth.internal.put(mut f, "scheduling", scheduling_json(v.scheduling)?) }
+    let accelerators: Vec<str> = []
+    for a in v.accelerators { accelerators.push(auth.internal.object([("acceleratorType", auth.internal.quoted(full(a.type, "$scope/acceleratorTypes"))), ("acceleratorCount", "${a.count}")])) }
+    if accelerators.len() > 0 { auth.internal.put(mut f, "guestAccelerators", auth.internal.array(accelerators.view_of())) }
+    auth.internal.put_flag(mut f, "deletionProtection", v.deletion_protection)
+    auth.internal.put_flag(mut f, "canIpForward", v.can_ip_forward)
+    auth.internal.put_text(mut f, "hostname", v.hostname)
+    auth.internal.put_text(mut f, "minCpuPlatform", v.min_cpu_platform)
+    auth.internal.done(f)
+}
+
+priv fn attached_json(d: AttachedDisk, scope: str) -> str {
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "source", full(d.source, "$scope/disks"))
+    auth.internal.put_flag(mut f, "boot", d.boot)
+    // Always said, since Google's default depends on how the disk is made.
+    auth.internal.put(mut f, "autoDelete", "${d.auto_delete}")
+    auth.internal.put_text(mut f, "mode", if d.read_only { "READ_ONLY" } else { "READ_WRITE" })
+    auth.internal.put_text(mut f, "type", if d.scratch { "SCRATCH" } else { "PERSISTENT" })
+    auth.internal.put_text(mut f, "deviceName", d.device_name)
+    if d.initialize is .Some(n) {
+        let g = auth.internal.fields()
+        auth.internal.put_text(mut g, "sourceImage", full(n.source_image, "global/images"))
+        auth.internal.put_text(mut g, "sourceSnapshot", full(n.source_snapshot, "global/snapshots"))
+        auth.internal.put_large(mut g, "diskSizeGb", n.size_gb)
+        auth.internal.put_text(mut g, "diskType", full(n.type, "$scope/diskTypes"))
+        auth.internal.put_text(mut g, "diskName", n.name)
+        auth.internal.put_labels(mut g, "labels", n.labels)
+        auth.internal.put(mut f, "initializeParams", auth.internal.done(g))
+    }
+    auth.internal.done(f)
+}
+
+priv fn interface_json(n: NetworkInterface) -> str {
+    let f = auth.internal.fields()
+    let network: str = if n.network.len() == 0 && n.subnetwork.len() == 0 { "default" } else { n.network.clone() }
+    auth.internal.put_text(mut f, "network", full(network, "global/networks"))
+    auth.internal.put_text(mut f, "subnetwork", n.subnetwork)
+    auth.internal.put_text(mut f, "networkIP", n.network_ip)
+    let access: Vec<str> = []
+    for a in n.access_configs {
+        let g = auth.internal.fields()
+        auth.internal.put_text(mut g, "type", "ONE_TO_ONE_NAT")
+        auth.internal.put_text(mut g, "name", "External NAT")
+        auth.internal.put_text(mut g, "natIP", a.nat_ip)
+        access.push(auth.internal.done(g))
+    }
+    if access.len() > 0 { auth.internal.put(mut f, "accessConfigs", auth.internal.array(access.view_of())) }
+    auth.internal.done(f)
+}
+
+priv fn metadata_json(metadata: Vec<(str, str)>, fingerprint: str) -> str {
+    let items: Vec<str> = []
+    for m in metadata { items.push(auth.internal.object([("key", auth.internal.quoted(m.0)), ("value", auth.internal.quoted(m.1))])) }
+    let f = auth.internal.fields()
+    auth.internal.put(mut f, "items", auth.internal.array(items.view_of()))
+    auth.internal.put_text(mut f, "fingerprint", fingerprint)
+    auth.internal.done(f)
+}
+
+priv fn scheduling_json(s: Scheduling) -> str fails { grpc.Status } {
+    let f = auth.internal.fields()
+    if s.spot { auth.internal.put_text(mut f, "provisioningModel", "SPOT"); auth.internal.put(mut f, "automaticRestart", "false") }
+    if s.spot || s.terminate_on_maintenance { auth.internal.put_text(mut f, "onHostMaintenance", "TERMINATE") }
+    if s.spot || s.max_run_duration is .Some(_) { auth.internal.put_text(mut f, "instanceTerminationAction", if s.delete_on_termination { "DELETE" } else { "STOP" }) } else if s.delete_on_termination {
+        fail invalid("delete_on_termination is only for spot machines and those with a max_run_duration")
+    }
+    if s.max_run_duration is .Some(d) {
+        if d.ns < 1_000_000_000 { fail invalid("max_run_duration must be a second or more") }
+        auth.internal.put(mut f, "maxRunDuration", auth.internal.object([("seconds", "\"${d.ns / 1_000_000_000}\"")]))
+    }
+    auth.internal.done(f)
+}
+
+priv fn instance_from(j: InstanceJson) -> Instance {
+    let out = Instance {
+        name: j.name.clone(), machine_type: auth.internal.last_part(j.machineType), description: j.description.clone(), labels: auth.internal.sorted(j.labels),
+        deletion_protection: j.deletionProtection, can_ip_forward: j.canIpForward, hostname: j.hostname.clone(), min_cpu_platform: j.minCpuPlatform.clone(),
+        id: std.text.parse_u64(j.id) ?? 0, status: status_from(j.status), status_message: j.statusMessage.clone(), zone: auth.internal.last_part(j.zone),
+        created: auth.internal.time_from(j.creationTimestamp), last_started: auth.internal.time_from(j.lastStartTimestamp), last_stopped: auth.internal.time_from(j.lastStopTimestamp),
+    }
+    for d in j.disks {
+        out.disks.push(AttachedDisk { source: short(d.source), boot: d.boot, auto_delete: d.autoDelete, read_only: d.mode == "READ_ONLY", scratch: d.type == "SCRATCH", device_name: d.deviceName.clone(), size_gb: auth.internal.number(d.diskSizeGb) })
+    }
+    for n in j.networkInterfaces {
+        let access: Vec<AccessConfig> = []
+        for a in n.accessConfigs { access.push(AccessConfig { nat_ip: a.natIP.clone() }) }
+        out.network_interfaces.push(NetworkInterface { network: short(n.network), subnetwork: short(n.subnetwork), network_ip: n.networkIP.clone(), access_configs: access })
+    }
+    if j.metadata is .Some(m) { for x in m.items { out.metadata.push((x.key.clone(), x.value.clone())) } }
+    out.metadata.sort()
+    if j.tags is .Some(t) { out.tags = t.items.clone() }
+    for a in j.serviceAccounts { out.service_accounts.push(ServiceAccount { email: a.email.clone(), scopes: a.scopes.clone() }) }
+    for a in j.guestAccelerators { out.accelerators.push(Accelerator { type: auth.internal.last_part(a.acceleratorType), count: a.acceleratorCount }) }
+    if j.scheduling is .Some(s) {
+        out.scheduling = Scheduling { spot: s.provisioningModel == "SPOT", delete_on_termination: s.instanceTerminationAction == "DELETE", terminate_on_maintenance: s.onHostMaintenance == "TERMINATE" }
+        if s.maxRunDuration is .Some(d) {
+            let seconds: i64 = auth.internal.number(d.seconds)
+            if seconds > 0 && seconds < 9_223_372_035 { out.scheduling.max_run_duration = .Some(std.time.Duration { ns: seconds * 1_000_000_000 + d.nanos }) }
+        }
+    }
+    out
+}
+
+priv fn status_from(s: str) -> InstanceStatus {
+    match s {
+        "PROVISIONING" => .Provisioning,
+        "STAGING" | "PENDING" => .Staging,
+        "RUNNING" => .Running,
+        "STOPPING" | "PENDING_STOP" | "DEPROVISIONING" => .Stopping,
+        "SUSPENDING" => .Suspending,
+        "SUSPENDED" => .Suspended,
+        "REPAIRING" => .Repairing,
+        "TERMINATED" | "STOPPED" => .Terminated,
+        _ => .Unknown,
+    }
+}

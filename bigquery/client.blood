@@ -1,0 +1,105 @@
+/// BigQuery, for running queries, and managing and filling datasets and tables.
+///
+/// Every error is a [[grpc.Status]], as in the other clients, although BigQuery is called over
+/// plain HTTPS.
+namespace bigquery
+
+priv const HOST: str = "https://bigquery.googleapis.com"
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Where to run queries, such as `EU` or `us-east1`. If empty, BigQuery goes by the tables used.
+    pub location: str = "",
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// Time allowed for waiting for a query or other job to finish. When the time is up the job
+    /// still goes on. Zero means no limit.
+    pub job_timeout_ms: u64 = 600_000,
+}
+
+/// Works on one project. Close it when done.
+pub struct Client {
+    priv rest: auth.internal.Rest,
+    priv project: str,
+    priv location: str,
+    priv timeout_ms: u64,
+    priv job_timeout_ms: u64,
+}
+
+/// A client for the project called `project`, which pays for the queries. If the environment
+/// variable `BIGQUERY_EMULATOR_HOST` is set, such as to `localhost:9050`, uses that emulator,
+/// without auth. The emulator needs an `http.Client` that allows plain HTTP.
+pub fn Client.new(project: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    check_name(project, "project")?
+    let ClientConfig { credentials, location, timeout_ms, job_timeout_ms } = move config
+    if std.sys.Env.var_non_empty("BIGQUERY_EMULATOR_HOST") is .Some(address) {
+        let base: str = if address.starts_with("http://") { address.clone() } else { "http://$address" }
+        let rest = auth.internal.Rest.new("BigQuery", "$base/bigquery/v2", auth.Credentials.anonymous(), timeout_ms)?
+        return Client { rest, project: project.clone(), location, timeout_ms, job_timeout_ms }
+    }
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let rest = auth.internal.Rest.new("BigQuery", "$HOST/bigquery/v2", move creds, timeout_ms)?
+    Client { rest, project: project.clone(), location, timeout_ms, job_timeout_ms }
+}
+
+/// Gives up the client.
+pub fn Client.close(move c: Client) {
+    let Client { rest, .. } = move c
+    auth.internal.Rest.close(move rest)
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// Sends one request to `path`, which follows `projects/P/`, and returns the JSON that comes back.
+/// `repeatable` says that sending it twice does no harm.
+priv fn call(c: Client, method: http.Method, path: str, body: str, repeatable: bool, project: str = "") -> str needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let owner: str = if project.len() == 0 { c.project.clone() } else { project.clone() }
+    c.rest.call(method, "projects/$owner/$path", body, repeatable)?
+}
+
+@derive(std.Json)
+priv struct ErrorProto { reason: str = "", location: str = "", message: str = "" }
+
+// ---- JSON --------------------------------------------------------------------------------
+
+priv fn quoted(s: str) -> str { auth.internal.quoted(s) }
+
+priv fn object(fields: [(str, str)]) -> str { auth.internal.object(fields) }
+
+priv fn array(items: [str]) -> str { auth.internal.array(items) }
+
+priv fn query_string(params: [(str, str)]) -> str { auth.internal.query_string(params) }
+
+priv fn check_name(name: str, kind: str) fails { grpc.Status } { auth.internal.check_name(name, kind)? }
+
+priv fn labels_json(labels: [(str, str)]) -> str {
+    let fields: Vec<(str, str)> = []
+    for l in labels { fields.push((l.0.clone(), quoted(l.1))) }
+    object(fields.view_of())
+}
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("BigQuery sent an invalid reply: $what") }
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+priv fn from_json<T: std.Json>(text: str) -> T fails { grpc.Status } {
+    try { std.json.decode<T>(text)? } catch { err => fail bad_reply(err.format()) }
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { grpc.Status } {
+    try { "blood_${std.enc.base64_str(std.sys.Random.bytes(18)?.view_of(), .UrlNoPad)}" } catch { _ => fail grpc.Status.internal("this machine gives no random numbers") }
+}
+
+/// Milliseconds since 1970, as BigQuery writes them in text.
+priv fn time_from_ms(text: str) -> Option<std.time.Timestamp> {
+    let ms: i64 = std.text.parse_i64(text) ?? { return .None }
+    if ms <= 0 || ms > 9_223_372_036_854 { return .None }
+    .Some(std.time.Timestamp { ns: ms * 1_000_000 })
+}

@@ -1,0 +1,80 @@
+/// Tests that need no server.
+namespace bigtable
+
+@derive(std.Json)
+priv struct AcceptanceFile { tests: Vec<AcceptanceTest> }
+
+@derive(std.Json)
+priv struct AcceptanceTest { name: str, reply: str, results: Vec<AcceptanceCell> }
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct AcceptanceCell {
+    rk: str, fm: str, qual: str, ts: i64, value: str, label: str, error: bool,
+}
+
+priv fn as_text(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+test "rows are assembled as Google's acceptance tests expect" {
+    // Taken from google-cloud-go by testserver/rowfixture.
+    provide { std.sys.Host } {
+        let file = std.json.decode<AcceptanceFile>(std.sys.Fs.read_text("bigtable/testdata/read_rows.json")?)?
+        assert file.tests.len() > 40
+        for t in file.tests {
+            let reply = googleapis.bigtable.v2.ReadRowsResponse.decode(std.enc.base64_decode_vec(t.reply, .Standard)?.view_of(), wire_limits())?
+            let got: Vec<AcceptanceCell> = []
+            let reader = ChunkReader { reversed: false }
+            try {
+                for i in 0..reply.chunks.len() {
+                    if chunk_process(mut reader, mut reply.chunks[i])? is .Some(row) {
+                        for c in row.items {
+                            got.push(AcceptanceCell {
+                                rk: row.key_text(), fm: c.family.clone(), qual: as_text(c.column), ts: c.timestamp.micros,
+                                value: as_text(c.value), label: if c.labels.len() > 0 { c.labels[0].clone() } else { "" }, error: false,
+                            })
+                        }
+                    }
+                }
+                chunk_finish(reader)?
+            } catch { _ => got.push(AcceptanceCell { rk: "", fm: "", qual: "", ts: 0, value: "", label: "", error: true }) }
+            if got != t.results { std.sys.Stdio.eprintln("failed: ${t.name}\n got $got\nwant ${t.results}") }
+            assert got == t.results
+        }
+    }
+}
+
+test "a prefix range ends at the next possible prefix" {
+    assert prefix_range("ab") == new_range("ab", "ac")
+    assert prefix_successor(b"a\xff\xff") == b"b"
+    assert prefix_successor(b"\xff\xff") == []
+    assert prefix_range("") == infinite_range("")
+}
+
+test "what is left of a read excludes everything already seen" {
+    let set = row_range_list([row_list([b"a", b"m", b"z"]), new_closed_range("b", "k"), new_range("n", "p"), infinite_range("x")])
+    let forward = rowset_after(set, b"m", false)
+    assert forward == row_range_list([row_list([b"z"]), new_range("n", "p"), infinite_range("x")])
+    let backward = rowset_after(set, b"m", true)
+    assert backward == row_range_list([row_list([b"a"]), new_closed_range("b", "k")])
+    assert rowset_after(infinite_range(""), b"q", false) == RowSet { ranges: [KeyRange { start: .Open(b"q"), end: .Unbounded }] }
+    assert rowset_is_empty(rowset_after(new_closed_range("b", "k"), b"k", false))
+}
+
+test "impossible ranges are empty, not the whole table" {
+    assert rowset_is_empty(new_range("b", "a"))
+    assert rowset_is_empty(new_range("a", "a"))
+    assert !rowset_is_empty(new_closed_range("a", "a"))
+    assert rowset_is_empty(row_list([]))
+    assert rowset_to_proto(new_range("b", "a")).row_ranges.len() == 0
+}
+
+test "only changes that do the same when repeated are repeated" {
+    let m = Mutation.new()
+    m.set("f", "c", Timestamp { micros: 1_234_567 }, "v")
+    m.delete_cells_in_family("g")
+    assert repeatable(m.ops)
+    m.set("f", "c", SERVER_TIME, "v")
+    assert !repeatable(m.ops)
+    let n = Mutation.new()
+    n.add_int_to_cell("f", "c", Timestamp { micros: 1_000 }, 1)
+    assert !repeatable(n.ops)
+}

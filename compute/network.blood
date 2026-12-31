@@ -1,0 +1,286 @@
+/// Firewall rules, addresses and networks.
+namespace compute
+
+// ---- Firewall rules ----------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Direction {
+    /// Into the machines.
+    Ingress,
+    /// Out of the machines.
+    Egress,
+}
+
+/// What a rule is about.
+@derive(std.Eq, std.Show)
+pub struct Protocol {
+    /// `tcp`, `udp`, `icmp`, or `all`.
+    pub name: str,
+    /// Such as `22` or `8000-9000`. If empty, every port.
+    pub ports: Vec<str> = [],
+}
+
+/// Lets traffic through, or stops it. Without any rules, nothing gets in and everything gets out.
+@derive(std.Eq, std.Show)
+pub struct Firewall {
+    pub name: str,
+    /// Its name or full name.
+    pub network: str = "default",
+    pub description: str = "",
+    pub direction: Direction = .Ingress,
+    /// What to let through. A rule has either this or `denied`.
+    pub allowed: Vec<Protocol> = [],
+    pub denied: Vec<Protocol> = [],
+    /// For traffic coming in, from where, such as `10.0.0.0/8`. Traffic that matches this or
+    /// `source_tags` counts. If both are empty, Google takes it to mean anywhere, so
+    /// [[Firewalls.insert]] refuses that. Write `0.0.0.0/0`.
+    pub source_ranges: Vec<str> = [],
+    /// For traffic coming in, from machines with one of these tags.
+    pub source_tags: Vec<str> = [],
+    /// For traffic going out, to where. If empty, anywhere.
+    pub destination_ranges: Vec<str> = [],
+    /// Only for machines with one of these tags. If empty, for all in the network.
+    pub target_tags: Vec<str> = [],
+    /// From 0 to 65535. The rule with the lowest number wins.
+    pub priority: u32 = 1_000,
+    /// It does nothing.
+    pub disabled: bool = false,
+    /// Not settable.
+    pub id: u64 = 0,
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+}
+
+/// The project's firewall rules.
+pub struct Firewalls { priv at: Place }
+
+pub fn Client.firewalls(c: Client) -> Firewalls from { c } { Firewalls { at: place(c, "", "firewalls") } }
+
+pub fn Firewalls.insert(v: Firewalls, rule: Firewall) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(rule.name, "rule")?
+    change(v.at.client, .Post, path_of(v.at)?, firewall_json(rule)?)?
+}
+
+/// Replaces the rule with the same name.
+pub fn Firewalls.update(v: Firewalls, rule: Firewall) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.at.client, .Put, item_path(v.at, rule.name)?, firewall_json(rule)?)? }
+
+pub fn Firewalls.get(v: Firewalls, name: str) -> Firewall needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { firewall_from(fetch<FirewallJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Firewalls.list(v: Firewalls, filter: str = "") -> Vec<Firewall> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Firewall> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<FirewallList>(text)?.items { out.push(firewall_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct FirewallList { items: Vec<FirewallJson> = [] }
+
+/// Deletes a rule. What it let through is cut off soon after.
+pub fn Firewalls.delete(v: Firewalls, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.at.client, .Delete, item_path(v.at, name)?, "")? }
+
+@derive(std.Json)
+priv struct FirewallJson {
+    name: str = "", network: str = "", description: str = "", direction: str = "", allowed: Vec<ProtocolJson> = [], denied: Vec<ProtocolJson> = [], sourceRanges: Vec<str> = [], sourceTags: Vec<str> = [],
+    destinationRanges: Vec<str> = [], targetTags: Vec<str> = [], priority: u32 = 0, disabled: bool = false, id: str = "", creationTimestamp: str = "",
+}
+
+@derive(std.Json)
+priv struct ProtocolJson { IPProtocol: str = "", ports: Vec<str> = [] }
+
+priv fn firewall_json(r: Firewall) -> str fails { grpc.Status } {
+    if (r.allowed.len() == 0) == (r.denied.len() == 0) { fail invalid("a firewall rule needs either allowed or denied") }
+    if r.direction is .Ingress && r.source_ranges.len() + r.source_tags.len() == 0 { fail invalid("say where the traffic comes from in source_ranges; for anywhere, write 0.0.0.0/0") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", r.name)
+    auth.internal.put_text(mut f, "network", full(r.network, "global/networks"))
+    auth.internal.put_text(mut f, "description", r.description)
+    auth.internal.put_text(mut f, "direction", match r.direction { .Ingress => "INGRESS", .Egress => "EGRESS" })
+    if r.allowed.len() > 0 { auth.internal.put(mut f, "allowed", protocols_json(r.allowed)) }
+    if r.denied.len() > 0 { auth.internal.put(mut f, "denied", protocols_json(r.denied)) }
+    auth.internal.put_texts(mut f, "sourceRanges", r.source_ranges)
+    auth.internal.put_texts(mut f, "sourceTags", r.source_tags)
+    auth.internal.put_texts(mut f, "destinationRanges", r.destination_ranges)
+    auth.internal.put_texts(mut f, "targetTags", r.target_tags)
+    auth.internal.put(mut f, "priority", "${r.priority}")
+    auth.internal.put(mut f, "disabled", "${r.disabled}")
+    auth.internal.done(f)
+}
+
+priv fn protocols_json(all: Vec<Protocol>) -> str {
+    let out: Vec<str> = []
+    for p in all {
+        let f = auth.internal.fields()
+        auth.internal.put_text(mut f, "IPProtocol", p.name)
+        auth.internal.put_texts(mut f, "ports", p.ports)
+        out.push(auth.internal.done(f))
+    }
+    auth.internal.array(out.view_of())
+}
+
+priv fn protocols_from(all: Vec<ProtocolJson>) -> Vec<Protocol> {
+    let out: Vec<Protocol> = []
+    for p in all { out.push(Protocol { name: p.IPProtocol.clone(), ports: p.ports.clone() }) }
+    out
+}
+
+priv fn firewall_from(j: FirewallJson) -> Firewall {
+    Firewall {
+        name: j.name.clone(), network: short(j.network), description: j.description.clone(), direction: if j.direction == "EGRESS" { .Egress } else { .Ingress }, allowed: protocols_from(j.allowed), denied: protocols_from(j.denied),
+        source_ranges: j.sourceRanges.clone(), source_tags: j.sourceTags.clone(), destination_ranges: j.destinationRanges.clone(), target_tags: j.targetTags.clone(), priority: j.priority, disabled: j.disabled,
+        id: std.text.parse_u64(j.id) ?? 0, created: auth.internal.time_from(j.creationTimestamp),
+    }
+}
+
+// ---- Addresses ---------------------------------------------------------------------------
+
+/// An address reserved for the project. Costs money while no machine uses it.
+@derive(std.Eq, std.Show)
+pub struct Address {
+    pub name: str,
+    pub description: str = "",
+    /// Reserve one inside this subnetwork, given by its full name, instead of an external one.
+    pub subnetwork: str = "",
+    /// Which one to reserve. Google picks one if empty.
+    pub address: str = "",
+    /// Not settable. `RESERVED`, or `IN_USE`.
+    pub status: str = "",
+    /// Not settable. The full names of what uses it.
+    pub users: Vec<str> = [],
+    /// Not settable. Empty for a global one.
+    pub location: str = "",
+    /// Not settable.
+    pub id: u64 = 0,
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+}
+
+/// The reserved addresses of one region, or the global ones.
+pub struct Addresses { priv at: Place }
+
+/// The addresses in a region, such as `europe-west1`, which machines there can use. Without a
+/// region the global ones, which only load balancers can.
+pub fn Client.addresses(c: Client, location: str = "") -> Addresses from { c } { Addresses { at: place(c, if location.len() > 0 { "regions/$location" } else { "" }, "addresses") } }
+
+/// Reserves an address. [[Addresses.get]] then tells which.
+pub fn Addresses.insert(v: Addresses, address: Address) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(address.name, "address")?
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", address.name)
+    auth.internal.put_text(mut f, "description", address.description)
+    auth.internal.put_text(mut f, "addressType", if address.subnetwork.len() > 0 { "INTERNAL" } else { "EXTERNAL" })
+    auth.internal.put_text(mut f, "subnetwork", address.subnetwork)
+    auth.internal.put_text(mut f, "address", address.address)
+    change(v.at.client, .Post, path_of(v.at)?, auth.internal.done(f))?
+}
+
+pub fn Addresses.get(v: Addresses, name: str) -> Address needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { address_from(fetch<AddressJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Addresses.list(v: Addresses, filter: str = "") -> Vec<Address> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Address> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<AddressList>(text)?.items { out.push(address_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct AddressList { items: Vec<AddressJson> = [] }
+
+/// Gives an address back.
+pub fn Addresses.delete(v: Addresses, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.at.client, .Delete, item_path(v.at, name)?, "")? }
+
+@derive(std.Json)
+priv struct AddressJson { name: str = "", description: str = "", subnetwork: str = "", address: str = "", status: str = "", users: Vec<str> = [], r#region: str = "", id: str = "", creationTimestamp: str = "" }
+
+priv fn address_from(j: AddressJson) -> Address {
+    let users: Vec<str> = []
+    for u in j.users { users.push(short(u)) }
+    Address { name: j.name.clone(), description: j.description.clone(), subnetwork: short(j.subnetwork), address: j.address.clone(), status: j.status.clone(), users, location: auth.internal.last_part(j.r#region), id: std.text.parse_u64(j.id) ?? 0, created: auth.internal.time_from(j.creationTimestamp) }
+}
+
+// ---- Networks ----------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct Network {
+    pub name: str,
+    pub description: str,
+    /// It has a subnetwork in every region by itself.
+    pub auto_create_subnetworks: bool,
+    /// Their full names.
+    pub subnetworks: Vec<str>,
+    pub id: u64,
+}
+
+/// The project's networks. This client only reads them.
+pub struct Networks { priv at: Place }
+
+pub fn Client.networks(c: Client) -> Networks from { c } { Networks { at: place(c, "", "networks") } }
+
+pub fn Networks.get(v: Networks, name: str) -> Network needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { network_from(fetch<NetworkJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Networks.list(v: Networks, filter: str = "") -> Vec<Network> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Network> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<NetworkList>(text)?.items { out.push(network_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct NetworkList { items: Vec<NetworkJson> = [] }
+
+@derive(std.Json)
+priv struct NetworkJson { name: str = "", description: str = "", autoCreateSubnetworks: bool = false, subnetworks: Vec<str> = [], id: str = "" }
+
+priv fn network_from(j: NetworkJson) -> Network {
+    let subnetworks: Vec<str> = []
+    for s in j.subnetworks { subnetworks.push(short(s)) }
+    Network { name: j.name.clone(), description: j.description.clone(), auto_create_subnetworks: j.autoCreateSubnetworks, subnetworks, id: std.text.parse_u64(j.id) ?? 0 }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Subnetwork {
+    pub name: str,
+    pub description: str,
+    /// The network's full name.
+    pub network: str,
+    /// Its addresses, such as `10.132.0.0/20`.
+    pub ip_cidr_range: str,
+    /// Machines without an external address can reach Google's services.
+    pub private_ip_google_access: bool,
+    /// Its full name, for [[NetworkInterface]].
+    pub self_link: str,
+    pub id: u64,
+}
+
+/// The subnetworks of one region. This client only reads them.
+pub struct Subnetworks { priv at: Place }
+
+/// The subnetworks in a region, such as `europe-west1`.
+pub fn Client.subnetworks(c: Client, location: str) -> Subnetworks from { c } { Subnetworks { at: place(c, "regions/$location", "subnetworks") } }
+
+pub fn Subnetworks.get(v: Subnetworks, name: str) -> Subnetwork needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { subnetwork_from(fetch<SubnetworkJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Subnetworks.list(v: Subnetworks, filter: str = "") -> Vec<Subnetwork> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Subnetwork> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<SubnetworkList>(text)?.items { out.push(subnetwork_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SubnetworkList { items: Vec<SubnetworkJson> = [] }
+
+@derive(std.Json)
+priv struct SubnetworkJson { name: str = "", description: str = "", network: str = "", ipCidrRange: str = "", privateIpGoogleAccess: bool = false, selfLink: str = "", id: str = "" }
+
+priv fn subnetwork_from(j: SubnetworkJson) -> Subnetwork {
+    Subnetwork { name: j.name.clone(), description: j.description.clone(), network: short(j.network), ip_cidr_range: j.ipCidrRange.clone(), private_ip_google_access: j.privateIpGoogleAccess, self_link: short(j.selfLink), id: std.text.parse_u64(j.id) ?? 0 }
+}

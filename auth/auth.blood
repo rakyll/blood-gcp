@@ -1,0 +1,433 @@
+/// Application default credentials and other auth mechanisms. Finds credentials the way Google's
+/// own libraries do and turns them into short-lived access tokens.
+namespace auth
+
+/// Full access to every Google Cloud API the account may use.
+pub const SCOPE_CLOUD_PLATFORM: str = "https://www.googleapis.com/auth/cloud-platform"
+
+priv const GOOGLE_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+priv const METADATA_HOST: str = "metadata.google.internal"
+priv const JWT_GRANT: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+/// Replace a token this long before it expires, as Google's own clients do.
+priv const REFRESH_EARLY_S: i64 = 225
+priv const JWT_LIFETIME_S: i64 = 3600
+priv const TOKEN_ATTEMPTS: u64 = 3
+priv const MAX_TOKEN_REPLY_BYTES: u64 = 1_048_576
+
+/// Why auth failed. Never carries a key, token or secret.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// No credentials were found anywhere this library looks.
+    NotFound { detail: str },
+    /// A credentials file could not be read or is not valid.
+    BadFile { path: str, detail: str },
+    /// The credentials file is of a kind this library does not support yet.
+    Unsupported { kind: str },
+    /// Google refused to issue a token.
+    Rejected { status: u16, detail: str },
+    /// The token server could not be reached, or gave a temporary error.
+    Unavailable { detail: str },
+}
+
+/// The error in plain words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound { detail } => detail.clone(),
+        .BadFile { path, detail } => "cannot use $path: $detail",
+        .Unsupported { kind } => "credentials of type \"$kind\" are not supported",
+        .Rejected { status, detail } => "refused with HTTP $status: $detail",
+        .Unavailable { detail } => detail.clone(),
+    }
+}
+
+priv enum Source {
+    Anonymous,
+    Fixed { token: str },
+    User { client_id: str, client_secret: str, refresh_token: str },
+    ServiceAccount { email: str, key_id: str, key_der: Vec<u8>, token_url: str },
+    Metadata { host: str },
+}
+
+/// Auth for Google Cloud, plus the access token it last obtained.
+/// Deliberately has no `Show`, so it cannot be printed by accident.
+pub struct Credentials {
+    priv source: Source,
+    priv scopes: Vec<str>,
+    priv project_id: Option<str> = .None,
+    priv quota_project: Option<str> = .None,
+    priv token: str = "",
+    priv expires_s: i64 = 0,
+}
+
+/// Every field any supported credentials file may hold.
+@derive(std.Json)
+priv struct CredentialsFile {
+    type: str = "",
+    project_id: Option<str> = .None,
+    quota_project_id: Option<str> = .None,
+    client_id: Option<str> = .None,
+    client_secret: Option<str> = .None,
+    refresh_token: Option<str> = .None,
+    client_email: Option<str> = .None,
+    private_key_id: Option<str> = .None,
+    private_key: Option<str> = .None,
+    token_uri: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct TokenReply {
+    access_token: str = "",
+    expires_in: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct TokenRefusal {
+    error: str = "",
+    error_description: str = "",
+}
+
+@derive(std.Json)
+priv struct JwtHeader { alg: str, typ: str, kid: str }
+
+@derive(std.Json)
+priv struct JwtClaims { iss: str, scope: str, aud: str, iat: i64, exp: i64 }
+
+priv fn credentials_from(move source: Source) -> Credentials {
+    Credentials { source, scopes: [SCOPE_CLOUD_PLATFORM] }
+}
+
+/// No credentials at all, for local emulators.
+pub fn Credentials.anonymous() -> Credentials { credentials_from(.Anonymous) }
+
+/// An access token obtained elsewhere. It is never refreshed.
+pub fn Credentials.access_token(token: str) -> Credentials {
+    credentials_from(.Fixed { token: token.clone() })
+}
+
+/// The account attached to the Google Cloud machine this program runs on.
+pub fn Credentials.metadata_server() -> Credentials needs { std.sys.Env } {
+    let host: str = std.sys.Env.var_non_empty("GCE_METADATA_HOST") ?? METADATA_HOST
+    credentials_from(.Metadata { host })
+}
+
+/// Reads the contents of a credentials file, which is a service account key or the file written by
+/// `gcloud auth application-default login`. `path` only labels errors.
+pub fn Credentials.from_json(text: str, path: str = "credentials") -> Credentials fails { Error } {
+    let file: CredentialsFile = try {
+        std.json.decode<CredentialsFile>(text)?
+    } catch { _ => fail bad_file(path, "it is not valid JSON") }
+    let creds: Credentials = match file.type {
+        "authorized_user" => credentials_from(.User {
+            client_id: need(file.client_id, path, "client_id")?,
+            client_secret: need(file.client_secret, path, "client_secret")?,
+            refresh_token: need(file.refresh_token, path, "refresh_token")?,
+        }),
+        "service_account" => {
+            let token_url: str = file.token_uri.clone() ?? GOOGLE_TOKEN_URL
+            // The signed request is as good as the key for an hour, so never send it in the clear.
+            if !token_url.starts_with("https://") { fail bad_file(path, "token_uri must start with https://") }
+            credentials_from(.ServiceAccount {
+                email: need(file.client_email, path, "client_email")?,
+                key_id: file.private_key_id.clone() ?? "",
+                key_der: pem_key(need(file.private_key, path, "private_key")?, path)?,
+                token_url,
+            })
+        },
+        "" => fail bad_file(path, "it has no \"type\""),
+        other => fail Error.Unsupported { kind: other.clone() },
+    }
+    creds.project_id = file.project_id.clone()
+    creds.quota_project = file.quota_project_id.clone()
+    creds
+}
+
+/// Reads a credentials file from disk.
+pub fn Credentials.from_file(path: str) -> Credentials needs { std.sys.Fs } fails { Error } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail bad_file(path, "it cannot be read"),
+    }
+    Credentials.from_json(text, path)?
+}
+
+/// Finds credentials like Google's own libraries ("Application Default Credentials"). It tries
+/// the file named by `GOOGLE_APPLICATION_CREDENTIALS`, the file written by
+/// `gcloud auth application-default login`, then the machine's own account on Google Cloud.
+pub fn Credentials.find_default() -> Credentials
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { Error } {
+    let creds: Credentials = find_source()?
+    if std.sys.Env.var_non_empty("GOOGLE_CLOUD_PROJECT") is .Some(project) { creds.project_id = .Some(project) }
+    if std.sys.Env.var_non_empty("GOOGLE_CLOUD_QUOTA_PROJECT") is .Some(project) { creds.quota_project = .Some(project) }
+    creds
+}
+
+priv fn find_source() -> Credentials
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { Error } {
+    if std.sys.Env.var_non_empty("GOOGLE_APPLICATION_CREDENTIALS") is .Some(path) {
+        return Credentials.from_file(path)?
+    }
+    if gcloud_dir() is .Some(dir) {
+        let path: str = "$dir/application_default_credentials.json"
+        if std.sys.Fs.exists(path) ?? false { return Credentials.from_file(path)? }
+    }
+    let creds: Credentials = Credentials.metadata_server()
+    try {
+        creds.refresh()?
+    } catch {
+        Error.Unavailable { detail } => fail Error.NotFound {
+            detail: "no credentials found; run `gcloud auth application-default login`, or set GOOGLE_APPLICATION_CREDENTIALS to a key file (this is not a Google Cloud machine either: $detail)",
+        },
+        err => fail err,
+    }
+    creds.project_id = metadata_project(creds)
+    creds
+}
+
+priv fn gcloud_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLOUDSDK_CONFIG") is .Some(dir) { return .Some(dir) }
+    if std.sys.Env.var_non_empty("APPDATA") is .Some(dir) { return .Some("$dir/gcloud") }
+    if std.sys.Env.var_non_empty("HOME") is .Some(dir) { return .Some("$dir/.config/gcloud") }
+    .None
+}
+
+/// Asks for these permissions instead of [[SCOPE_CLOUD_PLATFORM]]. Credentials from
+/// `gcloud` always keep the permissions chosen when they were made.
+pub fn Credentials.with_scopes(move c: Credentials, move scopes: Vec<str>) -> Credentials {
+    let out = move c
+    out.scopes = scopes
+    out.token = ""
+    out.expires_s = 0
+    out
+}
+
+/// The project to bill for and count quota against, when it differs from the one being used.
+pub fn Credentials.with_quota_project(move c: Credentials, project: str) -> Credentials {
+    let out = move c
+    out.quota_project = .Some(project.clone())
+    out
+}
+
+/// The project these credentials belong to, when known.
+pub fn Credentials.project_id(c: Credentials) -> Option<str> { c.project_id.clone() }
+
+/// The project set by [[Credentials.with_quota_project]] or the credentials file.
+pub fn Credentials.quota_project(c: Credentials) -> Option<str> { c.quota_project.clone() }
+
+pub fn Credentials.is_anonymous(c: Credentials) -> bool { c.source is .Anonymous }
+
+/// A current access token, fetching a new one when the last is missing or about to expire.
+/// Returns `.None` for anonymous credentials.
+pub fn Credentials.bearer(mut c: Credentials) -> Option<str>
+    needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { Error } {
+    match c.source {
+        .Anonymous => return .None,
+        .Fixed { token } => return .Some(token.clone()),
+        _ => (),
+    }
+    let now: i64 = unix_s()
+    if c.token.len == 0 || c.expires_s - now <= REFRESH_EARLY_S {
+        try {
+            c.refresh()?
+        } catch {
+            // A temporary failure does not matter while the current token still works.
+            err => if c.token.len == 0 || c.expires_s <= unix_s() || !(err is .Unavailable { .. }) { fail err },
+        }
+    }
+    .Some(c.token.clone())
+}
+
+/// Fetches a new access token now.
+pub fn Credentials.refresh(mut c: Credentials)
+    needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { Error } {
+    let backoff: auth.internal.Backoff = auth.internal.Backoff.new()
+    let attempt: u64 = 1
+    let reply: TokenReply = loop {
+        try {
+            break request_token(c)?
+        } catch { err => {
+            if !(err is .Unavailable { .. }) || attempt >= TOKEN_ATTEMPTS || c.source is .Metadata { .. } { fail err }
+        } }
+        attempt += 1
+        let _ = backoff.pause(std.u64.MAX)
+    }
+    c.expires_s = unix_s() + reply.expires_in
+    c.token = reply.access_token
+}
+
+priv fn request_token(c: Credentials) -> TokenReply
+    needs { std.sys.Clock, http.Client, crypto.Crypto } fails { Error } {
+    match c.source {
+        .User { client_id, client_secret, refresh_token } => {
+            let form: str = ""
+            push_form(mut form, "grant_type", "refresh_token")
+            push_form(mut form, "client_id", client_id)
+            push_form(mut form, "client_secret", client_secret)
+            push_form(mut form, "refresh_token", refresh_token)
+            post_token(GOOGLE_TOKEN_URL, form)?
+        },
+        .ServiceAccount { email, key_id, key_der, token_url } => {
+            let now: i64 = unix_s()
+            let claims = JwtClaims {
+                iss: email.clone(),
+                scope: join(c.scopes.view_of(), " "),
+                aud: token_url.clone(),
+                iat: now,
+                exp: now + JWT_LIFETIME_S,
+            }
+            let form: str = ""
+            push_form(mut form, "grant_type", JWT_GRANT)
+            push_form(mut form, "assertion", sign_jwt(key_id, key_der.view_of(), claims)?)
+            post_token(token_url, form)?
+        },
+        .Metadata { host } => {
+            let query: str = ""
+            push_form(mut query, "scopes", join(c.scopes.view_of(), ","))
+            let reply = metadata_get(host, "instance/service-accounts/default/token?$query")?
+            read_token(reply)?
+        },
+        .Anonymous | .Fixed { .. } => fail Error.Unsupported { kind: "refreshing a fixed or anonymous token" },
+    }
+}
+
+priv fn post_token(url: str, form: str) -> TokenReply needs { http.Client } fails { Error } {
+    let options = http.RequestOptions {
+        headers: [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")],
+        max_response_bytes: .Some(MAX_TOKEN_REPLY_BYTES),
+    }
+    let reply: http.ClientResponse = try {
+        http.Client.post(url, .Text { data: form.clone() }, options)?
+    } catch { err => fail Error.Unavailable { detail: transport_text(err) } }
+    read_token(reply)?
+}
+
+priv fn metadata_get(host: str, path: str) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let options = http.RequestOptions {
+        headers: [("Metadata-Flavor", "Google")],
+        timeout: .Some(http.ClientTimeout { connect_ms: 3_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }),
+        max_response_bytes: .Some(MAX_TOKEN_REPLY_BYTES),
+    }
+    let reply: http.ClientResponse = try {
+        http.Client.get("http://$host/computeMetadata/v1/$path", options)?
+    } catch { err => fail Error.Unavailable { detail: transport_text(err) } }
+    // Some networks answer for any name; the real server always identifies itself.
+    let flavor: str = reply.header("Metadata-Flavor") ?? ""
+    if flavor != "Google" { fail Error.Unavailable { detail: "$host is not Google's metadata server" } }
+    reply
+}
+
+/// What the metadata server of the Google Cloud machine this program runs on says at `path`, such
+/// as `instance/zone`. `.None` if it says nothing, or there is no such server. Not a public API.
+pub fn auth.internal.metadata_value(path: str) -> Option<str> needs { std.sys.Env, http.Client } {
+    let host: str = std.sys.Env.var_non_empty("GCE_METADATA_HOST") ?? METADATA_HOST
+    try {
+        let reply = metadata_get(host, path)?
+        if reply.status != 200 { return .None }
+        let text: str = reply.text()?.trim().clone()
+        if text.len() > 0 { .Some(text) } else { .None }
+    } catch { _ => .None }
+}
+
+priv fn metadata_project(c: Credentials) -> Option<str> needs { http.Client } {
+    let .Metadata { host } = c.source else { return .None }
+    try {
+        let reply = metadata_get(host, "project/project-id")?
+        if reply.status == 200 { .Some(reply.text()?.trim().clone()) } else { .None }
+    } catch { _ => .None }
+}
+
+priv fn read_token(reply: http.ClientResponse) -> TokenReply fails { Error } {
+    let text: str = try { reply.text()? } catch { _ => "" }
+    if reply.status != 200 {
+        if reply.status >= 500 || reply.status == 429 || reply.status == 408 {
+            fail Error.Unavailable { detail: "the token server answered HTTP ${reply.status}" }
+        }
+        let detail: str = try {
+            let refusal = std.json.decode<TokenRefusal>(text)?
+            if refusal.error_description.len > 0 { "${refusal.error}: ${refusal.error_description}" } else { refusal.error }
+        } catch { _ => "" }
+        fail Error.Rejected { status: reply.status, detail }
+    }
+    let token: TokenReply = try {
+        std.json.decode<TokenReply>(text)?
+    } catch { _ => fail Error.Rejected { status: 200, detail: "the token server's answer was not understood" } }
+    if token.access_token.len == 0 || token.expires_in <= 0 {
+        fail Error.Rejected { status: 200, detail: "the token server's answer had no usable token" }
+    }
+    token
+}
+
+/// Builds the RS256-signed request a service account trades for an access token (RFC 7523).
+priv fn sign_jwt(key_id: str, key_der: [u8], claims: JwtClaims) -> str needs { crypto.Crypto } fails { Error } {
+    let head: str = std.json.encode(JwtHeader { alg: "RS256", typ: "JWT", kid: key_id.clone() })
+    let body: str = std.json.encode(claims)
+    let text: str = "${b64url(head)}.${b64url(body)}"
+    let signature: Vec<u8> = try {
+        let key = crypto.rsa.SecretKey.from_pkcs8_der(key_der)?
+        defer crypto.rsa.SecretKey.wipe(move key)
+        key.sign(.Pkcs1v15, .Sha256, text)?
+    } catch { _ => fail bad_file("credentials", "its private_key cannot be used") }
+    "$text.${b64url(signature.view_of())}"
+}
+
+priv fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// Extracts the key from its PEM text (`-----BEGIN PRIVATE KEY-----`).
+priv fn pem_key(pem: str, path: str) -> Vec<u8> fails { Error } {
+    let body: str = ""
+    let inside: bool = false
+    let ended: bool = false
+    for line in pem.split("\n") {
+        let t = line.trim()
+        if t == "-----BEGIN PRIVATE KEY-----" {
+            inside = true
+        } else if t == "-----END PRIVATE KEY-----" {
+            ended = inside
+            break
+        } else if inside {
+            body.push(t)
+        }
+    }
+    if !ended || body.len == 0 { fail bad_file(path, "private_key is not a PEM private key") }
+    try {
+        std.enc.base64_decode_vec(body, .Standard)?
+    } catch { _ => fail bad_file(path, "private_key is not a PEM private key") }
+}
+
+priv fn need(value: Option<str>, path: str, name: str) -> str fails { Error } {
+    let .Some(v) = value else { fail bad_file(path, "it has no \"$name\"") }
+    if v.len == 0 { fail bad_file(path, "it has no \"$name\"") }
+    v.clone()
+}
+
+priv fn bad_file(path: str, detail: str) -> Error {
+    Error.BadFile { path: path.clone(), detail: detail.clone() }
+}
+
+/// Describes a failed request without its URL or headers.
+priv fn transport_text(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => "$kind",
+        http.ClientError.Response { kind, .. } => "$kind",
+    }
+}
+
+priv fn push_form(mut out: str, name: str, value: str) {
+    if out.len > 0 { out.push("&") }
+    out.push(name)
+    out.push("=")
+    std.url.encode_form_bytes(mut out, value)
+}
+
+priv fn join(parts: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn unix_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

@@ -1,0 +1,466 @@
+/// Instances.
+namespace memorystore
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InstanceState {
+    /// Something this client does not know.
+    Unknown,
+    Creating,
+    /// It works.
+    Active,
+    /// It works, and is being changed.
+    Updating,
+    Deleting,
+    Migrating,
+}
+
+/// How large each node is. `node_size_gb` of an [[Instance]] tells how much it holds.
+@derive(Copy, std.Eq, std.Show)
+pub enum NodeType {
+    /// When creating, let Google choose.
+    Unspecified,
+    /// The cheapest, for trying things out. It shares its processor with others.
+    SharedCoreNano,
+    HighmemMedium,
+    HighmemXlarge,
+    Highmem2xlarge,
+    StandardSmall,
+    StandardLarge,
+    HighcpuMedium,
+    CustomPico,
+    CustomMicro,
+    CustomMini,
+    /// One this client does not know.
+    Other(i32),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Mode {
+    /// When creating, let Google choose.
+    Unspecified,
+    /// Data is spread over shards, which needs a client that knows about them.
+    Cluster,
+    /// One shard, for any client.
+    ClusterDisabled,
+    /// One this client does not know.
+    Other(i32),
+}
+
+/// What programs must show to connect.
+@derive(Copy, std.Eq, std.Show)
+pub enum AuthorizationMode {
+    /// Nothing. Whoever can reach its network can connect.
+    Disabled,
+    /// A Google access token, as the password.
+    Iam,
+    Token,
+    /// One this client does not know.
+    Other(i32),
+}
+
+/// Whether data also goes to disk, so that it survives the loss of every node.
+@derive(Copy, std.Eq, std.Show)
+pub enum Persistence {
+    Disabled,
+    /// Everything, once in a while. The second part is when to take the first.
+    Snapshots(SnapshotPeriod, Option<std.time.Timestamp>),
+    /// Each write is added to a file.
+    AppendOnly(AppendFsync),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SnapshotPeriod {
+    OneHour,
+    SixHours,
+    TwelveHours,
+    TwentyFourHours,
+    /// One this client does not know.
+    Other(i32),
+}
+
+/// How soon writes reach the disk.
+@derive(Copy, std.Eq, std.Show)
+pub enum AppendFsync {
+    /// Whenever the system finds time, often within 30 seconds.
+    Never,
+    /// A second of writes can be lost.
+    EverySecond,
+    /// At once, which makes writes slower.
+    Always,
+    /// One this client does not know.
+    Other(i32),
+}
+
+/// A backup every day.
+@derive(Copy, std.Eq, std.Show)
+pub struct AutomatedBackup {
+    /// When to start, in UTC, from 0 to 23.
+    pub start_hour: i32,
+    /// How long to keep each, from a day to a year.
+    pub retention: std.time.Duration = std.time.seconds(3_024_000),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Weekday { Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday }
+
+/// When Google may work on an instance. In UTC.
+@derive(Copy, std.Eq, std.Show)
+pub struct MaintenanceWindow {
+    pub day: Weekday,
+    /// From 0 to 23.
+    pub start_hour: i32,
+}
+
+/// What to fill a new instance with.
+@derive(std.Eq, std.Show)
+pub enum ImportSource {
+    /// The full name of a [[Backup]].
+    Backup(str),
+    /// Files in Cloud Storage, such as `gs://my-bucket/file.rdb`, in the instance's region.
+    Gcs(Vec<str>),
+}
+
+/// A Valkey instance. To create one, `name` is enough.
+@derive(std.Eq, std.Show)
+pub struct Instance {
+    /// From 4 to 63 small letters, digits and hyphens.
+    pub name: str,
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+    /// How many parts the data is spread over. More than one needs the mode `Cluster`.
+    pub shard_count: i32 = 1,
+    /// Copies of each shard, which take over if it fails and can answer reads.
+    pub replica_count: i32 = 0,
+    pub node_type: NodeType = .Unspecified,
+    /// Such as `VALKEY_8_0`. If empty when creating, Google chooses.
+    pub engine_version: str = "",
+    /// Settings of Valkey, such as `maxmemory-policy`. Sorted by key when read.
+    pub engine_configs: Vec<(str, str)> = [],
+    pub mode: Mode = .Unspecified,
+    pub authorization_mode: AuthorizationMode = .Disabled,
+    /// Connections must use TLS. [[Instances.certificate_authority]] tells whom to trust then.
+    pub transit_encryption: bool = false,
+    pub persistence: Persistence = .Disabled,
+    /// The network it can be reached from, by its name or full name. The network needs a service
+    /// connection policy for Memorystore.
+    pub network: str = "default",
+    /// Keep every node in this zone, which is faster but fails with it. If empty, they are spread over
+    /// several.
+    pub zone: str = "",
+    /// It cannot be deleted until this is turned off.
+    pub deletion_protection: bool = false,
+    pub automated_backup: Option<AutomatedBackup> = .None,
+    /// If `.None`, Google may work on it at any time.
+    pub maintenance_window: Option<MaintenanceWindow> = .None,
+    /// Only for creating.
+    pub import_from: Option<ImportSource> = .None,
+    /// Not settable.
+    pub uid: str = "",
+    /// Not settable. Such as `europe-west1`.
+    pub location: str = "",
+    /// Not settable.
+    pub state: InstanceState = .Unknown,
+    /// Not settable. Where to connect to.
+    pub endpoints: Vec<Endpoint> = [],
+    /// Not settable. How much each node holds.
+    pub node_size_gb: f64 = 0.0,
+    /// Not settable. The full name of the collection its backups are in, if it has any.
+    pub backup_collection: str = "",
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+    /// Not settable.
+    pub updated: Option<std.time.Timestamp> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EndpointKind {
+    /// Something this client does not know, or a part of the cluster that clients need not know.
+    Unknown,
+    /// For clients that know about shards. They find the nodes from here.
+    Discovery,
+    /// For reading and writing.
+    Primary,
+    /// For reading from replicas.
+    Reader,
+}
+
+/// An address inside your network.
+@derive(std.Eq, std.Show)
+pub struct Endpoint {
+    pub address: str,
+    /// Zero if not known.
+    pub port: i32 = 0,
+    pub kind: EndpointKind = .Unknown,
+}
+
+/// Changes for [[Instances.update]]. Anything left as `.None` stays as it is.
+@derive(std.Eq, std.Show)
+pub struct InstanceToUpdate {
+    /// Replaces every label.
+    pub labels: Option<Vec<(str, str)>> = .None,
+    pub shard_count: Option<i32> = .None,
+    pub replica_count: Option<i32> = .None,
+    pub node_type: Option<NodeType> = .None,
+    /// To a newer one.
+    pub engine_version: Option<str> = .None,
+    /// Replaces every setting.
+    pub engine_configs: Option<Vec<(str, str)>> = .None,
+    /// With `.Disabled`, what was on disk is deleted.
+    pub persistence: Option<Persistence> = .None,
+    pub deletion_protection: Option<bool> = .None,
+    /// `.Some(.None)` stops them. Those that exist stay.
+    pub automated_backup: Option<Option<AutomatedBackup>> = .None,
+    /// `.Some(.None)` lets Google choose.
+    pub maintenance_window: Option<Option<MaintenanceWindow>> = .None,
+}
+
+/// What [[Instances.list]] found.
+@derive(std.Eq, std.Show)
+pub struct InstanceList {
+    pub instances: Vec<Instance> = [],
+    /// Locations that did not answer, so their instances are missing.
+    pub unreachable: Vec<str> = [],
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// The instances of one location.
+pub struct Instances { priv client: view Client, priv location: str }
+
+/// The instances in `location`, such as `europe-west1`. For [[Instances.list]] it can be `-`, for
+/// everywhere.
+pub fn Client.instances(c: Client, location: str) -> Instances from { c } { Instances { client: c, location: location.clone() } }
+
+/// Creates an instance. That often takes ten minutes.
+pub fn Instances.create(v: Instances, instance: Instance) -> Operation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let parent: str = location_path(v.client, v.location)?
+    auth.internal.check_name(instance.name, "instance")?
+    let request = googleapis.cloud.memorystore.v1.CreateInstanceRequest { parent: parent.clone(), instance_id: instance.name.clone(), instance: .Some(to_proto(v.client, instance)?), request_id: request_id()? }
+    change(v.client, "CreateInstance", request.encode().view_of(), "parent", parent)?
+}
+
+pub fn Instances.get(v: Instances, name: str) -> Instance
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = instance_path(v, name)?
+    let request = googleapis.cloud.memorystore.v1.GetInstanceRequest { name: path.clone() }
+    let bytes: Vec<u8> = call(v.client, "${SERVICE}GetInstance", request.encode().view_of(), "name", path, true)?
+    from_proto(decoded(try googleapis.cloud.memorystore.v1.Instance.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// The instances of this location.
+pub fn Instances.list(v: Instances) -> InstanceList
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let parent: str = location_path(v.client, v.location)?
+    let request = googleapis.cloud.memorystore.v1.ListInstancesRequest { parent: parent.clone() }
+    let out = InstanceList {}
+    loop {
+        let bytes: Vec<u8> = call(v.client, "${SERVICE}ListInstances", request.encode().view_of(), "parent", parent, true)?
+        let reply = decoded(try googleapis.cloud.memorystore.v1.ListInstancesResponse.decode(bytes.view_of(), wire_limits()))?
+        for x in reply.instances { out.instances.push(from_proto(x)) }
+        for x in reply.unreachable { if !out.unreachable.contains(x) { out.unreachable.push(x.clone()) } }
+        if reply.next_page_token.len() == 0 { return out }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// Changes an instance, which keeps working meanwhile. Google may refuse some changes together, so if
+/// it does, make them one after another.
+pub fn Instances.update(v: Instances, name: str, changes: InstanceToUpdate) -> Operation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = instance_path(v, name)?
+    let pb = googleapis.cloud.memorystore.v1.Instance { name: path.clone() }
+    let paths: Vec<str> = []
+    if changes.labels is .Some(x) { set_labels(mut pb, x); paths.push("labels") }
+    if changes.shard_count is .Some(x) { pb.shard_count = x; paths.push("shard_count") }
+    if changes.replica_count is .Some(x) { pb.replica_count = .Some(x); paths.push("replica_count") }
+    if changes.node_type is .Some(x) { pb.node_type = node_type_to_proto(x); paths.push("node_type") }
+    if changes.engine_version is .Some(x) { pb.engine_version = x.clone(); paths.push("engine_version") }
+    if changes.engine_configs is .Some(x) { set_configs(mut pb, x); paths.push("engine_configs") }
+    if changes.persistence is .Some(x) { pb.persistence_config = .Some(persistence_to_proto(x)); paths.push("persistence_config") }
+    if changes.deletion_protection is .Some(x) { pb.deletion_protection_enabled = .Some(x); paths.push("deletion_protection_enabled") }
+    if changes.automated_backup is .Some(x) { pb.automated_backup_config = .Some(backup_to_proto(x)?); paths.push("automated_backup_config") }
+    if changes.maintenance_window is .Some(x) {
+        if x is .Some(w) { pb.maintenance_policy = .Some(window_to_proto(w)?) }
+        paths.push("maintenance_policy")
+    }
+    if paths.len() == 0 { fail invalid("no changes given") }
+    let request = googleapis.cloud.memorystore.v1.UpdateInstanceRequest { instance: .Some(pb), update_mask: .Some(googleapis.protobuf.FieldMask { paths }), request_id: request_id()? }
+    change(v.client, "UpdateInstance", request.encode().view_of(), "instance.name", path)?
+}
+
+/// Deletes an instance and all it holds. Its backups stay.
+pub fn Instances.delete(v: Instances, name: str) -> Operation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = instance_path(v, name)?
+    let request = googleapis.cloud.memorystore.v1.DeleteInstanceRequest { name: path.clone(), request_id: request_id()? }
+    change(v.client, "DeleteInstance", request.encode().view_of(), "name", path)?
+}
+
+/// Backs an instance up now. `id` names the backup, or Google does if it is empty. Google deletes it
+/// after `ttl`, which is a day or more, or a hundred years if `.None`.
+pub fn Instances.backup(v: Instances, name: str, id: str = "", ttl: Option<std.time.Duration> = .None) -> Operation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = instance_path(v, name)?
+    let request = googleapis.cloud.memorystore.v1.BackupInstanceRequest { name: path.clone() }
+    if id.len() > 0 { auth.internal.check_name(id, "backup")?; request.backup_id = .Some(id.clone()) }
+    if ttl is .Some(d) { request.ttl = .Some(duration_to_proto(d)) }
+    change(v.client, "BackupInstance", request.encode().view_of(), "name", path, false)?
+}
+
+/// The certificates to trust when connecting to an instance with `transit_encryption`, as PEM.
+pub fn Instances.certificate_authority(v: Instances, name: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = "${instance_path(v, name)?}/certificateAuthority"
+    let request = googleapis.cloud.memorystore.v1.GetCertificateAuthorityRequest { name: path.clone() }
+    let bytes: Vec<u8> = call(v.client, "${SERVICE}GetCertificateAuthority", request.encode().view_of(), "name", path, true)?
+    let out: Vec<str> = []
+    if decoded(try googleapis.cloud.memorystore.v1.CertificateAuthority.decode(bytes.view_of(), wire_limits()))?.server_ca is .Some(.ManagedServerCa(ca)) {
+        for chain in ca.ca_certs { for pem in chain.certificates { out.push(pem.clone()) } }
+    }
+    out
+}
+
+priv fn instance_path(v: Instances, name: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(name, "instance")?
+    "${location_path(v.client, v.location)?}/instances/$name"
+}
+
+// ---- Conversions -------------------------------------------------------------------------
+
+priv fn to_proto(c: Client, x: Instance) -> googleapis.cloud.memorystore.v1.Instance fails { grpc.Status } {
+    if x.network.len() == 0 { fail invalid("the instance needs a network") }
+    let network: str = if x.network.contains("/") { x.network.clone() } else { "projects/${c.project}/global/networks/${x.network}" }
+    let link = googleapis.cloud.memorystore.v1.PscAutoConnection { project_id: c.project.clone(), network }
+    let pb = googleapis.cloud.memorystore.v1.Instance {
+        shard_count: x.shard_count, replica_count: .Some(x.replica_count), node_type: node_type_to_proto(x.node_type), engine_version: x.engine_version.clone(),
+        mode: match x.mode { .Unspecified => .Unspecified, .Cluster => .Cluster, .ClusterDisabled => .ClusterDisabled, .Other(n) => .Unknown(n) },
+        authorization_mode: match x.authorization_mode { .Disabled => .AuthDisabled, .Iam => .IamAuth, .Token => .TokenAuth, .Other(n) => .Unknown(n) },
+        transit_encryption_mode: if x.transit_encryption { .ServerAuthentication } else { .TransitEncryptionDisabled },
+        persistence_config: .Some(persistence_to_proto(x.persistence)), deletion_protection_enabled: .Some(x.deletion_protection),
+        endpoints: [googleapis.cloud.memorystore.v1.Instance_InstanceEndpoint { connections: [googleapis.cloud.memorystore.v1.Instance_ConnectionDetail { connection: .Some(.PscAutoConnection(link)) }] }],
+    }
+    set_labels(mut pb, x.labels)
+    set_configs(mut pb, x.engine_configs)
+    if x.zone.len() > 0 { pb.zone_distribution_config = .Some(googleapis.cloud.memorystore.v1.ZoneDistributionConfig { mode: .SingleZone, zone: x.zone.clone() }) }
+    if x.automated_backup is .Some(_) { pb.automated_backup_config = .Some(backup_to_proto(x.automated_backup)?) }
+    if x.maintenance_window is .Some(w) { pb.maintenance_policy = .Some(window_to_proto(w)?) }
+    if x.import_from is .Some(source) {
+        pb.import_sources = .Some(match source { .Backup(name) => .ManagedBackupSource(googleapis.cloud.memorystore.v1.Instance_ManagedBackupSource { backup: name.clone() }), .Gcs(uris) => .GcsSource(googleapis.cloud.memorystore.v1.Instance_GcsBackupSource { uris: uris.clone() }) })
+    }
+    pb
+}
+
+priv fn set_labels(mut pb: googleapis.cloud.memorystore.v1.Instance, all: Vec<(str, str)>) { for l in all { pb.labels.push(googleapis.cloud.memorystore.v1.Instance_LabelsEntry { key: l.0.clone(), value: l.1.clone() }) } }
+
+priv fn set_configs(mut pb: googleapis.cloud.memorystore.v1.Instance, all: Vec<(str, str)>) { for l in all { pb.engine_configs.push(googleapis.cloud.memorystore.v1.Instance_EngineConfigsEntry { key: l.0.clone(), value: l.1.clone() }) } }
+
+priv fn check_hour(hour: i32) fails { grpc.Status } { if hour < 0 || hour > 23 { fail invalid("$hour is not an hour from 0 to 23") } }
+
+priv fn backup_to_proto(x: Option<AutomatedBackup>) -> googleapis.cloud.memorystore.v1.AutomatedBackupConfig fails { grpc.Status } {
+    let .Some(b) = x else { return googleapis.cloud.memorystore.v1.AutomatedBackupConfig { automated_backup_mode: .Disabled } }
+    check_hour(b.start_hour)?
+    let daily = googleapis.cloud.memorystore.v1.AutomatedBackupConfig_FixedFrequencySchedule { start_time: .Some(googleapis.r#type.TimeOfDay { hours: b.start_hour }) }
+    googleapis.cloud.memorystore.v1.AutomatedBackupConfig { automated_backup_mode: .Enabled, schedule: .Some(.FixedFrequencySchedule(daily)), retention: .Some(duration_to_proto(b.retention)) }
+}
+
+priv fn window_to_proto(w: MaintenanceWindow) -> googleapis.cloud.memorystore.v1.MaintenancePolicy fails { grpc.Status } {
+    check_hour(w.start_hour)?
+    let day: googleapis.r#type.DayOfWeek = match w.day { .Monday => .Monday, .Tuesday => .Tuesday, .Wednesday => .Wednesday, .Thursday => .Thursday, .Friday => .Friday, .Saturday => .Saturday, .Sunday => .Sunday }
+    googleapis.cloud.memorystore.v1.MaintenancePolicy { weekly_maintenance_window: [googleapis.cloud.memorystore.v1.WeeklyMaintenanceWindow { day, start_time: .Some(googleapis.r#type.TimeOfDay { hours: w.start_hour }) }] }
+}
+
+priv fn persistence_to_proto(x: Persistence) -> googleapis.cloud.memorystore.v1.PersistenceConfig {
+    match x {
+        .Disabled => googleapis.cloud.memorystore.v1.PersistenceConfig { mode: .Disabled },
+        .Snapshots(period, start) => {
+            let rdb = googleapis.cloud.memorystore.v1.PersistenceConfig_RDBConfig {
+                rdb_snapshot_period: match period { .OneHour => .OneHour, .SixHours => .SixHours, .TwelveHours => .TwelveHours, .TwentyFourHours => .TwentyFourHours, .Other(n) => .Unknown(n) },
+            }
+            if start is .Some(t) { rdb.rdb_snapshot_start_time = .Some(time_to_proto(t)) }
+            googleapis.cloud.memorystore.v1.PersistenceConfig { mode: .Rdb, rdb_config: .Some(rdb) }
+        },
+        .AppendOnly(sync) => {
+            let append_fsync: googleapis.cloud.memorystore.v1.PersistenceConfig_AOFConfig_AppendFsync = match sync { .Never => .Never, .EverySecond => .EverySec, .Always => .Always, .Other(n) => .Unknown(n) }
+            googleapis.cloud.memorystore.v1.PersistenceConfig { mode: .Aof, aof_config: .Some(googleapis.cloud.memorystore.v1.PersistenceConfig_AOFConfig { append_fsync }) }
+        },
+    }
+}
+
+priv fn persistence_from_proto(pb: Option<googleapis.cloud.memorystore.v1.PersistenceConfig>) -> Persistence {
+    let .Some(x) = pb else { return .Disabled }
+    match x.mode {
+        .Rdb => {
+            let .Some(rdb) = x.rdb_config else { return .Snapshots(.Other(0), .None) }
+            .Snapshots(match rdb.rdb_snapshot_period { .Unspecified => .Other(0), .OneHour => .OneHour, .SixHours => .SixHours, .TwelveHours => .TwelveHours, .TwentyFourHours => .TwentyFourHours, .Unknown(n) => .Other(n) }, time_from_proto(rdb.rdb_snapshot_start_time))
+        },
+        .Aof => {
+            let .Some(aof) = x.aof_config else { return .AppendOnly(.EverySecond) }
+            .AppendOnly(match aof.append_fsync { .Unspecified => .EverySecond, .Never => .Never, .EverySec => .EverySecond, .Always => .Always, .Unknown(n) => .Other(n) })
+        },
+        _ => .Disabled,
+    }
+}
+
+priv fn node_type_to_proto(x: NodeType) -> googleapis.cloud.memorystore.v1.Instance_NodeType {
+    match x {
+        .Unspecified => .Unspecified, .SharedCoreNano => .SharedCoreNano, .HighmemMedium => .HighmemMedium, .HighmemXlarge => .HighmemXlarge, .Highmem2xlarge => .Highmem2xlarge, .StandardSmall => .StandardSmall,
+        .StandardLarge => .StandardLarge, .HighcpuMedium => .HighcpuMedium, .CustomPico => .CustomPico, .CustomMicro => .CustomMicro, .CustomMini => .CustomMini, .Other(n) => .Unknown(n),
+    }
+}
+
+priv fn node_type_from_proto(x: googleapis.cloud.memorystore.v1.Instance_NodeType) -> NodeType {
+    match x {
+        .Unspecified => .Unspecified, .SharedCoreNano => .SharedCoreNano, .HighmemMedium => .HighmemMedium, .HighmemXlarge => .HighmemXlarge, .Highmem2xlarge => .Highmem2xlarge, .StandardSmall => .StandardSmall,
+        .StandardLarge => .StandardLarge, .HighcpuMedium => .HighcpuMedium, .CustomPico => .CustomPico, .CustomMicro => .CustomMicro, .CustomMini => .CustomMini, .Unknown(n) => .Other(n),
+    }
+}
+
+priv fn from_proto(pb: googleapis.cloud.memorystore.v1.Instance) -> Instance {
+    let parts = pb.name.split("/")
+    let out = Instance {
+        name: last_part(pb.name), location: if parts.len() == 6 { parts[3].clone() } else { "" }, uid: pb.uid.clone(), shard_count: pb.shard_count, replica_count: pb.replica_count ?? 0,
+        node_type: node_type_from_proto(pb.node_type), engine_version: pb.engine_version.clone(),
+        mode: match pb.mode { .Unspecified => .Unspecified, .Cluster => .Cluster, .Standalone => .ClusterDisabled, .ClusterDisabled => .ClusterDisabled, .Unknown(n) => .Other(n) },
+        authorization_mode: match pb.authorization_mode { .Unspecified => .Disabled, .AuthDisabled => .Disabled, .IamAuth => .Iam, .TokenAuth => .Token, .Unknown(n) => .Other(n) },
+        transit_encryption: pb.transit_encryption_mode is .ServerAuthentication, persistence: persistence_from_proto(pb.persistence_config), network: "",
+        deletion_protection: pb.deletion_protection_enabled ?? false,
+        state: match pb.state { .Creating => .Creating, .Active => .Active, .Updating => .Updating, .Deleting => .Deleting, .Migrating => .Migrating, _ => .Unknown },
+        node_size_gb: if pb.node_config is .Some(n) { n.size_gb } else { 0.0 }, created: time_from_proto(pb.create_time), updated: time_from_proto(pb.update_time),
+    }
+    if pb.backup_collection is .Some(x) { out.backup_collection = x.clone() }
+    for l in pb.labels { out.labels.push((l.key.clone(), l.value.clone())) }
+    for l in pb.engine_configs { out.engine_configs.push((l.key.clone(), l.value.clone())) }
+    out.labels.sort()
+    out.engine_configs.sort()
+    if pb.zone_distribution_config is .Some(z) && z.mode is .SingleZone { out.zone = z.zone.clone() }
+    for e in pb.endpoints { for d in e.connections {
+        let .Some(.PscAutoConnection(link)) = d.connection else { continue }
+        if out.network.len() == 0 { out.network = link.network.clone() }
+        if link.ip_address.len() == 0 { continue }
+        out.endpoints.push(Endpoint {
+            address: link.ip_address.clone(), port: if link.ports is .Some(.Port(n)) { n } else { 0 },
+            kind: match link.connection_type { .Discovery => .Discovery, .Primary => .Primary, .Reader => .Reader, _ => .Unknown },
+        })
+    } }
+    if pb.automated_backup_config is .Some(b) && b.automated_backup_mode is .Enabled {
+        let hour: i32 = if b.schedule is .Some(.FixedFrequencySchedule(s)) && s.start_time is .Some(t) { t.hours } else { 0 }
+        out.automated_backup = .Some(AutomatedBackup { start_hour: hour, retention: duration_from_proto(b.retention) ?? std.time.seconds(3_024_000) })
+    }
+    if pb.maintenance_policy is .Some(p) && p.weekly_maintenance_window.len() > 0 {
+        let w = p.weekly_maintenance_window[0]
+        let day: Option<Weekday> = match w.day { .Monday => .Some(.Monday), .Tuesday => .Some(.Tuesday), .Wednesday => .Some(.Wednesday), .Thursday => .Some(.Thursday), .Friday => .Some(.Friday), .Saturday => .Some(.Saturday), .Sunday => .Some(.Sunday), _ => .None }
+        if day is .Some(d) { out.maintenance_window = .Some(MaintenanceWindow { day: d, start_hour: if w.start_time is .Some(t) { t.hours } else { 0 } }) }
+    }
+    if pb.import_sources is .Some(source) {
+        out.import_from = .Some(match source { .ManagedBackupSource(b) => .Backup(b.backup.clone()), .GcsSource(g) => .Gcs(g.uris.clone()) })
+    }
+    out
+}

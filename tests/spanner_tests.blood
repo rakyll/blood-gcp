@@ -1,0 +1,286 @@
+/// The Spanner client against Google's emulator. Run with `./test.sh`, which starts it; without
+/// it these tests are skipped. `GCP_TEST_SPANNER_FLAKY` is the same emulator behind a proxy that
+/// misbehaves, described in the Spanner test server's `main.go`.
+namespace gcp_tests
+
+priv const INSTANCE: str = "projects/p/instances/blood"
+
+priv fn env_for(address: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("SPANNER_EMULATOR_HOST", address.clone())])? }
+
+priv fn spanner_client(address: str, db: str) -> spanner.Client
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(env_for(address)?) } { spanner.Client.new("p", "blood", db)? }
+}
+
+priv fn spanner_admin(address: str) -> spanner.DatabaseAdminClient
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(env_for(address)?) } { spanner.DatabaseAdminClient.new()? }
+}
+
+/// Creates a database with `statements` in it.
+priv fn fresh(address: str, db: str, statements: [str])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status, std.Malformed } {
+    let admin = spanner_admin(address)?
+    defer spanner.DatabaseAdminClient.close(move admin)
+    // Left over if the emulator outlives the tests.
+    let _ = try admin.drop_database("$INSTANCE/databases/$db")
+    admin.create_database(INSTANCE, db, statements)?
+}
+
+priv const SINGERS: str = "CREATE TABLE Singers (Id INT64 NOT NULL, Name STRING(MAX), Plays INT64) PRIMARY KEY (Id)"
+
+priv fn singer(id: i64, name: str, plays: i64) -> spanner.Mutation {
+    spanner.insert("Singers", ["Id", "Name", "Plays"], [.Int64(id), .String(name.clone()), .Int64(plays)])
+}
+
+priv fn sql(text: str, params: [(str, spanner.Value)]) -> spanner.Statement { spanner.Statement { sql: text.clone(), params: params.to_vec() } }
+
+/// The first column of every row that is left.
+priv fn drain(mut rows: spanner.RowIterator) -> Vec<i64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<i64> = []
+    while rows.next()? is .Some(row) { out.push(row.column(0)?) }
+    out
+}
+
+priv fn firsts(move rows: spanner.RowIterator) -> Vec<i64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } { drain(mut rows)? }
+
+test "Spanner databases can be created, changed, listed and dropped" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SPANNER") else { return }
+        let admin = spanner_admin(address)?
+        defer spanner.DatabaseAdminClient.close(move admin)
+        let name: str = "$INSTANCE/databases/admin-db"
+        let _ = try admin.drop_database(name)
+        admin.create_database(INSTANCE, "admin-db", [SINGERS])?
+        assert admin.list_databases(INSTANCE)?.contains(name)
+        admin.update_database_ddl(name, ["ALTER TABLE Singers ADD COLUMN Born DATE", "CREATE INDEX ByName ON Singers(Name)"])?
+        let ddl = admin.get_database_ddl(name)?
+        assert ddl.len() == 2 && ddl[0].contains("Born DATE") && ddl[1].starts_with("CREATE INDEX ByName")
+        match (try admin.update_database_ddl(name, ["CREATE TABLE Oops"])) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+        match (try admin.create_database(INSTANCE, "admin-db")) { .Err(err) => assert err.code is .AlreadyExists, _ => assert false }
+        admin.drop_database(name)?
+        assert !admin.list_databases(INSTANCE)?.contains(name)
+    }
+}
+
+test "a Spanner client takes short names" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let client = spanner_client("127.0.0.1:1", "d")?
+        defer spanner.Client.close(move client)
+        assert client.database_name() == "$INSTANCE/databases/d"
+        for (project, instance, db) in [("", "i", "d"), ("p", INSTANCE, "d"), ("p", "i", "")] {
+            match (try spanner.Client.new(project, instance, db)) {
+                .Ok(c) => { spanner.Client.close(move c); assert false },
+                .Err(err) => assert err.code is .InvalidArgument,
+            }
+        }
+    }
+}
+
+test "Spanner values of every type survive a round trip" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        for which in ["GCP_TEST_SPANNER", "GCP_TEST_SPANNER_FLAKY"] {
+            let .Some(address) = server(which) else { return }
+            let db: str = "types${which.len()}"
+            let .Some(direct) = server("GCP_TEST_SPANNER") else { return }
+            fresh(direct, db, ["CREATE TABLE T (K STRING(MAX), B BOOL, I INT64, F FLOAT64, G FLOAT32, S STRING(MAX), Y BYTES(MAX), W TIMESTAMP, D DATE, N NUMERIC, J JSON, AI ARRAY<INT64>, AS_ ARRAY<STRING(MAX)>, C TIMESTAMP OPTIONS (allow_commit_timestamp=true)) PRIMARY KEY (K)"])?
+            let client = spanner_client(address, db)?
+            defer spanner.Client.close(move client)
+            let columns: Vec<str> = ["K", "B", "I", "F", "G", "S", "Y", "W", "D", "N", "J", "AI", "AS_"]
+            let full: Vec<spanner.Value> = [
+                .String("full"), .Bool(true), .Int64(std.i64.MIN), .Float64(-0.1), .Float32(1.5), .String("héllo\n\"quoted\" 日本"), .Bytes([0u8, 255u8, 7u8]),
+                .Timestamp(std.time.parse_rfc3339("2001-02-03T04:05:06.123456789Z")?), .Date(std.time.parse_date("1999-12-31")?), .Numeric("-123.456"), .Json("{\"a\":[1,2]}"),
+                .Array([.Int64(1), .Null, .Int64(3)]), .Array([.String("ab"), .Null, .String("")]),
+            ]
+            let empty: Vec<spanner.Value> = [.String("nulls"), .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null]
+            let odd: Vec<spanner.Value> = [.String("odd"), .Bool(false), .Int64(0), .Float64(std.f64.INFINITY), .Float32(-std.f32.INFINITY), .String(""), .Bytes([]), .Null, .Null, .Numeric("0"), .Json("null"), .Array([]), .Array([])]
+            let made = client.apply([
+                spanner.insert("T", columns.view_of(), full.view_of()), spanner.insert("T", columns.view_of(), empty.view_of()), spanner.insert("T", columns.view_of(), odd.view_of()),
+                spanner.insert_map("T", [("K", .String("stamp")), ("C", .CommitTimestamp)]),
+            ])?
+            for want in [full, empty, odd] {
+                let .Some(row) = client.single().read_row("T", [want[0].clone()], columns.view_of())? else { fail grpc.Status.not_found("row") }
+                assert row.names == columns && row.values == want
+                // The same, as parameters of a query.
+                let params: Vec<(str, spanner.Value)> = []
+                for i in 0..columns.len() { params.push(("p$i", want[i].clone())) }
+                let echo = client.single().query(sql("SELECT @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10", params.view_of()[0..11]))?
+                let .Some(back) = echo.next()? else { fail grpc.Status.not_found("echo") }
+                assert back.values[2] == want[2] && back.values[5] == want[5] && back.values[6] == want[6] && back.values[10] == want[10]
+                assert echo.next()? is .None && echo.next()? is .None
+            }
+            let .Some(stamp) = client.single().read_row("T", [.String("stamp")], ["C"])? else { fail grpc.Status.not_found("stamp") }
+            assert made is .Some(_) && stamp.column<Option<std.time.Timestamp>>(0)? == made
+            let s = client.single().query(spanner.new_statement("SELECT ARRAY<STRUCT<a INT64, b STRING>>[(1, 'x'), (2, NULL)]"))?
+            let .Some(nested) = s.next()? else { fail grpc.Status.not_found("struct") }
+            assert nested.values[0] == .Array([.Struct([("a", .Int64(1)), ("b", .String("x"))]), .Struct([("a", .Int64(2)), ("b", .Null)])])
+        }
+    }
+}
+
+test "Spanner rows can be read by key, range and index, and queried" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        for which in ["GCP_TEST_SPANNER", "GCP_TEST_SPANNER_FLAKY"] {
+            let .Some(address) = server(which) else { return }
+            let .Some(direct) = server("GCP_TEST_SPANNER") else { return }
+            let db: str = "read${which.len()}"
+            fresh(direct, db, [SINGERS, "CREATE INDEX ByPlays ON Singers(Plays)"])?
+            let client = spanner_client(address, db)?
+            defer spanner.Client.close(move client)
+            let muts: Vec<spanner.Mutation> = []
+            for i in 0..100 { muts.push(singer(i.to_i64(), "singer $i", 1_000 - i.to_i64())) }
+            client.apply(muts.view_of())?
+
+            let tx = client.single()
+            assert firsts(tx.read("Singers", spanner.all_keys(), ["Id"]))?.len() == 100
+            assert firsts(tx.read("Singers", spanner.all_keys(), ["Id"], spanner.ReadOptions { limit: 3 }))? == [0, 1, 2]
+            assert firsts(tx.read("Singers", spanner.key_range([.Int64(10)], [.Int64(13)]), ["Id"]))? == [10, 11, 12]
+            assert firsts(tx.read("Singers", spanner.key_range([.Int64(10)], [.Int64(13)], .OpenClosed), ["Id"]))? == [11, 12, 13]
+            let some = spanner.key_sets([spanner.key([.Int64(50)]), spanner.key_set_from_keys([[.Int64(3)], [.Int64(999)]]), spanner.key_range([.Int64(98)], [.Int64(99)], .ClosedClosed)])
+            assert firsts(tx.read("Singers", some, ["Id"]))? == [3, 50, 98, 99]
+            assert firsts(tx.read("Singers", spanner.key_range([.Int64(901)], [.Int64(903)]), ["Id"], spanner.ReadOptions { index: "ByPlays" }))? == [99, 98]
+            assert tx.read_row("Singers", [.Int64(500)], ["Id"])? is .None
+
+            let found = tx.query(sql("SELECT Id, Name FROM Singers WHERE Id IN UNNEST(@ids) AND Name != @not ORDER BY Id DESC", [("ids", .Array([.Int64(1), .Int64(2), .Int64(3)])), ("not", .String("singer 2"))]), spanner.QueryOptions { priority: .Some(.Low), request_tag: "test" })?
+            let .Some(first) = found.next()? else { fail grpc.Status.not_found("row") }
+            assert first.column_by_name<i64>("Id")? == 3 && first.column<str>(1)? == "singer 3"
+            assert found.read_timestamp is .Some(_)
+            assert found.next()? is .Some(r) && r.column<i64>(0)? == 1
+            assert found.next()? is .None
+
+            let bad = tx.query(spanner.new_statement("SELECT nothing FROM Singers"))?
+            match (try bad.next()) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+            match (try bad.next()) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+
+            // One given up early leaves the connection usable.
+            let early = tx.read("Singers", spanner.all_keys(), ["Id"])
+            assert early.next()? is .Some(_)
+            early.stop()
+            assert early.next()? is .None
+        }
+    }
+}
+
+test "Spanner read-only transactions see one moment" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SPANNER") else { return }
+        fresh(address, "snapshot", [SINGERS])?
+        let client = spanner_client(address, "snapshot")?
+        defer spanner.Client.close(move client)
+        client.apply([singer(1, "a", 0)])?
+        let then = client.read_only_transaction()?
+        assert firsts(then.read("Singers", spanner.all_keys(), ["Id"]))? == [1]
+        client.apply([singer(2, "b", 0)])?
+        assert firsts(then.query(spanner.new_statement("SELECT Id FROM Singers"))?)? == [1]
+        assert firsts(client.single().query(spanner.new_statement("SELECT Id FROM Singers ORDER BY Id"))?)? == [1, 2]
+        let .Some(at) = then.timestamp() else { fail grpc.Status.internal("no time") }
+        assert firsts(client.single().with_timestamp_bound(.ReadTimestamp(at)).read("Singers", spanner.all_keys(), ["Id"]))? == [1]
+        assert firsts(client.single().with_timestamp_bound(.MinReadTimestamp(at)).read("Singers", spanner.key([.Int64(1)]), ["Id"]))? == [1]
+        assert firsts(client.read_only_transaction(.ReadTimestamp(at))?.read("Singers", spanner.all_keys(), ["Id"]))? == [1]
+    }
+}
+
+test "Spanner transactions take effect together, run again when aborted, or not at all" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        for which in ["GCP_TEST_SPANNER", "GCP_TEST_SPANNER_FLAKY"] {
+            let .Some(address) = server(which) else { return }
+            let .Some(direct) = server("GCP_TEST_SPANNER") else { return }
+            let db: str = "tx${which.len()}"
+            fresh(direct, db, [SINGERS])?
+            let client = spanner_client(address, db)?
+            defer spanner.Client.close(move client)
+            client.apply([singer(1, "a", 100), singer(2, "b", 0)])?
+
+            // Six in a row, so that behind the proxy every kind of commit comes up.
+            let runs: i64 = 0
+            for _ in 0..6 {
+                let done = client.read_write_transaction { tx => try {
+                    runs += 1
+                    let .Some(a) = tx.read_row("Singers", [.Int64(1)], ["Plays"])? else { fail grpc.Status.not_found("a") }
+                    let plays: i64 = a.column(0)?
+                    tx.buffer_write([spanner.update("Singers", ["Id", "Plays"], [.Int64(1), .Int64(plays - 10)])])?
+                    assert tx.update(sql("UPDATE Singers SET Plays = Plays + @n WHERE Id = 2", [("n", .Int64(10))]))? == 1
+                    // Its own changes show, except those to be written on commit.
+                    assert firsts(tx.query(spanner.new_statement("SELECT Plays FROM Singers ORDER BY Id"))?)? == [plays, 110 - plays]
+                } }?
+                assert done.commit_ts is .Some(_)
+            }
+            assert firsts(client.single().query(spanner.new_statement("SELECT Plays FROM Singers ORDER BY Id"))?)? == [40, 60]
+            if which == "GCP_TEST_SPANNER" { assert runs == 6 } else { assert runs > 6 }
+
+            // The caller's own error undoes everything and comes back as it was.
+            let tried: u64 = 0
+            let failed = try client.read_write_transaction { tx => try {
+                tried += 1
+                let _ = tx.update(spanner.new_statement("DELETE FROM Singers WHERE TRUE"))?
+                tx.buffer_write([singer(3, "c", 0)])?
+                fail grpc.Status.failed_precondition("changed my mind")
+            } }
+            match failed { .Err(err) => assert err.message == "changed my mind", _ => assert false }
+            // Behind the proxy, it may first be run again for a lost session.
+            if which == "GCP_TEST_SPANNER" { assert tried == 1 }
+            assert firsts(client.single().read("Singers", spanner.all_keys(), ["Id"]))? == [1, 2]
+
+            // So does the server's.
+            match (try client.apply([singer(3, "c", 0), singer(1, "again", 0)])) { .Err(err) => assert err.code is .AlreadyExists, _ => assert false }
+            assert client.single().read_row("Singers", [.Int64(3)], ["Id"])? is .None
+
+            let options = spanner.TransactionOptions { transaction_tag: "t", return_commit_stats: true, commit_priority: .Some(.Medium) }
+            let counts: Vec<i64> = []
+            let done = client.read_write_transaction_with_options(options) { tx => try {
+                counts = tx.batch_update([
+                    sql("INSERT INTO Singers (Id, Name, Plays) VALUES (@id, @name, 5), (4, 'd', 5)", [("id", .Int64(3)), ("name", .Null)]),
+                    spanner.new_statement("UPDATE Singers SET Plays = 6 WHERE Plays = 5"),
+                    spanner.new_statement("DELETE FROM Singers WHERE Id = 77"),
+                ])?
+                let back = tx.query(spanner.new_statement("UPDATE Singers SET Plays = 7 WHERE Plays = 6 THEN RETURN Id"))?
+                let ids = drain(mut back)?
+                ids.sort()
+                assert ids == [3, 4] && back.row_count == .Some(2)
+            } }?
+            assert counts == [2, 2, 0]
+            // The emulator does not count; the proxy makes a number up.
+            if which == "GCP_TEST_SPANNER_FLAKY" { assert done.mutation_count == .Some(42) }
+
+            let partly = try client.read_write_transaction { tx => try {
+                let _ = tx.batch_update([spanner.new_statement("DELETE FROM Singers WHERE Id = 1"), spanner.new_statement("DELETE FROM Nothing WHERE Id = 1")])?
+            } }
+            match partly { .Err(err) => assert err.code is .InvalidArgument && err.message.starts_with("statement 1, counting from 0: "), _ => assert false }
+
+            client.apply([spanner.delete("Singers", spanner.key([.Int64(4)])), spanner.insert_or_update_map("Singers", [("Id", .Int64(3)), ("Name", .String("new"))])])?
+            let .Some(c) = client.single().read_row("Singers", [.Int64(3)], ["Name", "Plays"])? else { fail grpc.Status.not_found("c") }
+            assert c.column<str>(0)? == "new" && c.column<i64>(1)? == 7
+            assert client.partitioned_update(spanner.new_statement("UPDATE Singers SET Plays = 0 WHERE TRUE"))? == 3
+            // Changes nothing, but is still a transaction.
+            assert client.apply([])? is .Some(_)
+        }
+    }
+}
+
+test "Spanner transactions that conflict are run again until both succeed" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SPANNER") else { return }
+        fresh(address, "conflict", [SINGERS])?
+        let one = spanner_client(address, "conflict")?
+        defer spanner.Client.close(move one)
+        let two = spanner_client(address, "conflict")?
+        defer spanner.Client.close(move two)
+        one.apply([singer(1, "a", 0)])?
+        let runs: u64 = 0
+        let add = sql("UPDATE Singers SET Plays = Plays + 1 WHERE Id = 1", [])
+        one.read_write_transaction { tx => try {
+            runs += 1
+            let _ = tx.read_row("Singers", [.Int64(1)], ["Plays"])?
+            // Another client gets in between, the first time round.
+            if runs == 1 { two.read_write_transaction { other => try { let _ = other.update(add)? } }? }
+            let _ = tx.update(add)?
+        } }?
+        assert runs == 2
+        assert firsts(one.single().read("Singers", spanner.all_keys(), ["Plays"]))? == [2]
+    }
+}

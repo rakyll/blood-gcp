@@ -1,0 +1,60 @@
+/// Finding out where the program runs.
+namespace logging
+
+/// What this program runs on, for [[LoggerConfig]]. That is App Engine, Cloud Run, Cloud Run functions,
+/// Kubernetes Engine or Compute Engine. `.None` anywhere else, which can take a few seconds to find
+/// out, so ask once. Needs an `http.Client` that allows plain HTTP and private addresses, as the
+/// machine's own account does. On Kubernetes, set the environment variables `CONTAINER_NAME`, and
+/// `NAMESPACE_NAME` if the pod has no service account token, since nothing else tells.
+pub fn detect_resource() -> Option<Resource> needs { std.sys.Env, std.sys.Fs, http.Client } {
+    let project: str = auth.internal.metadata_value("project/project-id") ?? { return .None }
+    let out = Resource { type: "", labels: [("project_id", project)] }
+    let service: str = env("K_SERVICE")
+    if env("GAE_SERVICE").len() > 0 && env("GAE_VERSION").len() > 0 {
+        out.type = "gae_app"
+        out.labels.push(("module_id", env("GAE_SERVICE")))
+        out.labels.push(("version_id", env("GAE_VERSION")))
+        out.labels.push(("zone", last_part("instance/zone")))
+    } else if service.len() > 0 && env("FUNCTION_TARGET").len() > 0 && env("FUNCTION_SIGNATURE_TYPE").len() > 0 {
+        out.type = "cloud_function"
+        out.labels.push(("function_name", service))
+        out.labels.push(("region", last_part("instance/region")))
+    } else if service.len() > 0 {
+        out.type = "cloud_run_revision"
+        out.labels.push(("service_name", service))
+        out.labels.push(("revision_name", env("K_REVISION")))
+        out.labels.push(("configuration_name", env("K_CONFIGURATION")))
+        out.labels.push(("location", last_part("instance/region")))
+    } else if env("CLOUD_RUN_JOB").len() > 0 {
+        out.type = "cloud_run_job"
+        out.labels.push(("job_name", env("CLOUD_RUN_JOB")))
+        out.labels.push(("location", last_part("instance/region")))
+    } else if auth.internal.metadata_value("instance/attributes/cluster-name") is .Some(cluster) {
+        out.type = "k8s_container"
+        out.labels.push(("cluster_name", cluster.clone()))
+        out.labels.push(("location", last_part("instance/attributes/cluster-location")))
+        out.labels.push(("namespace_name", namespace_name()))
+        out.labels.push(("pod_name", env("HOSTNAME")))
+        out.labels.push(("container_name", env("CONTAINER_NAME")))
+    } else if auth.internal.metadata_value("instance/id") is .Some(id) {
+        out.type = "gce_instance"
+        out.labels.push(("instance_id", id.clone()))
+        out.labels.push(("zone", last_part("instance/zone")))
+    } else { return .None }
+    out.labels.sort()
+    .Some(out)
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+/// Places come as `projects/123/zones/europe-west1-b`.
+priv fn last_part(path: str) -> str needs { std.sys.Env, http.Client } {
+    let text: str = auth.internal.metadata_value(path) ?? ""
+    let parts = text.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn namespace_name() -> str needs { std.sys.Env, std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text("/var/run/secrets/kubernetes.io/serviceaccount/namespace")?.trim().clone() } catch { _ => "" }
+    if text.len() > 0 { text } else { env("NAMESPACE_NAME") }
+}

@@ -1,0 +1,416 @@
+/// Datasets and tables.
+namespace bigquery
+
+/// Rows and bytes to put in one request at most.
+priv const MAX_INSERT_ROWS: u64 = 500
+priv const MAX_INSERT_BYTES: u64 = 5_000_000
+
+/// A column, or a field of a `STRUCT`.
+@derive(std.Eq, std.Show)
+pub struct FieldSchema {
+    pub name: str,
+    /// Such as `STRING`, `INT64`, `TIMESTAMP` or `STRUCT`.
+    pub type: str,
+    pub description: str = "",
+    /// It cannot be `NULL`.
+    pub required: bool = false,
+    /// It holds an array.
+    pub repeated: bool = false,
+    /// The fields of a `STRUCT`.
+    pub fields: Vec<FieldSchema> = [],
+}
+
+@derive(std.Json)
+priv struct SchemaJson { fields: Vec<FieldJson> = [] }
+
+@derive(std.Json)
+priv struct FieldJson { name: str = "", type: str = "", mode: str = "", description: str = "", fields: Vec<FieldJson> = [] }
+
+priv fn fields_from_json(fields: [FieldJson]) -> Vec<FieldSchema> {
+    let out: Vec<FieldSchema> = []
+    for f in fields {
+        // BigQuery still answers with the names of its older SQL.
+        let kind: str = match f.type { "INTEGER" => "INT64", "FLOAT" => "FLOAT64", "BOOLEAN" => "BOOL", "RECORD" => "STRUCT", _ => f.type.clone() }
+        out.push(FieldSchema { name: f.name.clone(), type: kind, description: f.description.clone(), required: f.mode == "REQUIRED", repeated: f.mode == "REPEATED", fields: fields_from_json(f.fields) })
+    }
+    out
+}
+
+priv fn schema_json(fields: [FieldSchema]) -> str {
+    let out: Vec<str> = []
+    for f in fields {
+        // The older name, which everything that speaks to BigQuery knows.
+        let kind: str = if f.type == "STRUCT" { "RECORD" } else { f.type.clone() }
+        let parts: Vec<(str, str)> = [("name", quoted(f.name)), ("type", quoted(kind)), ("mode", if f.repeated { "\"REPEATED\"" } else if f.required { "\"REQUIRED\"" } else { "\"NULLABLE\"" })]
+        if f.description.len() > 0 { parts.push(("description", quoted(f.description))) }
+        if f.fields.len() > 0 { parts.push(("fields", schema_json(f.fields.view_of()))) }
+        out.push(object(parts.view_of()))
+    }
+    array(out.view_of())
+}
+
+@derive(std.Json)
+priv struct TableReference { projectId: str = "", datasetId: str = "", tableId: str = "" }
+
+priv fn table_reference(project: str, dataset: str, table: str) -> str fails { grpc.Status } {
+    check_name(dataset, "dataset")?
+    check_name(table, "table")?
+    object([("projectId", quoted(project)), ("datasetId", quoted(dataset)), ("tableId", quoted(table))])
+}
+
+// ---- Datasets ----------------------------------------------------------------------------
+
+/// One dataset. Costs nothing to make; whether it exists shows on first use.
+pub struct Dataset { priv client: view Client, priv id: str, priv project: str }
+
+/// The dataset called `id`, in the client's project or in `project`.
+pub fn Client.dataset(c: Client, id: str, project: str = "") -> Dataset from { c } {
+    Dataset { client: c, id: id.clone(), project: if project.len() > 0 { project.clone() } else { c.project.clone() } }
+}
+
+@derive(std.Eq, std.Show)
+pub struct DatasetMetadata {
+    /// Such as `EU` or `us-east1`. Cannot be changed later.
+    pub location: str = "",
+    pub description: str = "",
+    pub friendly_name: str = "",
+    /// Sorted by key.
+    pub labels: Vec<(str, str)> = [],
+    /// New tables are deleted after this long.
+    pub default_table_expiration: Option<std.time.Duration> = .None,
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+    /// Not settable. Changes whenever the settings do.
+    pub etag: str = "",
+}
+
+/// Changes for [[Dataset.update]] and [[Table.update]]. Anything left as `.None` stays as it is.
+@derive(std.Eq, std.Show)
+pub struct MetadataToUpdate {
+    pub description: Option<str> = .None,
+    pub friendly_name: Option<str> = .None,
+    /// Labels to add or change. Others stay as they are.
+    pub set_labels: Vec<(str, str)> = [],
+    /// Keys of labels to remove.
+    pub delete_labels: Vec<str> = [],
+    /// Only for tables. Every column, the old ones included. Columns can be added, and required
+    /// ones made not so.
+    pub schema: Option<Vec<FieldSchema>> = .None,
+    /// Only for tables. When to delete it.
+    pub expires: Option<std.time.Timestamp> = .None,
+}
+
+@derive(std.Json)
+priv struct DatasetJson {
+    datasetReference: Option<DatasetReference> = .None,
+    location: str = "",
+    description: str = "",
+    friendlyName: str = "",
+    labels: std.Map<str, str> = std.Map.new(),
+    defaultTableExpirationMs: str = "",
+    creationTime: str = "",
+    etag: str = "",
+}
+
+@derive(std.Json)
+priv struct DatasetReference { datasetId: str = "" }
+
+@derive(std.Json)
+priv struct DatasetList { datasets: Vec<DatasetJson> = [], nextPageToken: str = "" }
+
+pub fn Dataset.create(d: Dataset, metadata: DatasetMetadata = DatasetMetadata {}) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    check_name(d.id, "dataset")?
+    let fields: Vec<(str, str)> = [("datasetReference", object([("projectId", quoted(d.project)), ("datasetId", quoted(d.id))]))]
+    let place: str = if metadata.location.len() > 0 { metadata.location.clone() } else { d.client.location.clone() }
+    if place.len() > 0 { fields.push(("location", quoted(place))) }
+    if metadata.description.len() > 0 { fields.push(("description", quoted(metadata.description))) }
+    if metadata.friendly_name.len() > 0 { fields.push(("friendlyName", quoted(metadata.friendly_name))) }
+    if metadata.labels.len() > 0 { fields.push(("labels", labels_json(metadata.labels))) }
+    if metadata.default_table_expiration is .Some(x) { fields.push(("defaultTableExpirationMs", "\"${x.ns / 1_000_000}\"")) }
+    let _ = call(d.client, .Post, "datasets", object(fields.view_of()), false, d.project)?
+}
+
+pub fn Dataset.metadata(d: Dataset) -> DatasetMetadata needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    dataset_from_json(from_json<DatasetJson>(call(d.client, .Get, dataset_path(d)?, "", true, d.project)?)?)
+}
+
+/// Changes some settings and returns them all.
+pub fn Dataset.update(d: Dataset, changes: MetadataToUpdate) -> DatasetMetadata needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if changes.schema is .Some(_) || changes.expires is .Some(_) { fail invalid("a dataset has no schema and does not expire") }
+    dataset_from_json(from_json<DatasetJson>(call(d.client, .Patch, dataset_path(d)?, changes_json(changes), true, d.project)?)?)
+}
+
+/// Deletes the dataset. Fails if it has tables, unless `contents` says to delete them too.
+pub fn Dataset.delete(d: Dataset, contents: bool = false) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let _ = call(d.client, .Delete, "${dataset_path(d)?}?deleteContents=$contents", "", false, d.project)?
+}
+
+/// The names of the project's datasets.
+pub fn Client.datasets(c: Client) -> Vec<str> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<str> = []
+    let token: str = ""
+    loop {
+        let list: DatasetList = from_json<DatasetList>(call(c, .Get, "datasets${query_string([("pageToken", token)])}", "", true)?)?
+        for d in list.datasets { if d.datasetReference is .Some(r) { out.push(r.datasetId.clone()) } }
+        if list.nextPageToken.len() == 0 { return out }
+        token = list.nextPageToken.clone()
+    }
+}
+
+priv fn dataset_path(d: Dataset) -> str fails { grpc.Status } {
+    check_name(d.project, "project")?
+    check_name(d.id, "dataset")?
+    "datasets/${d.id}"
+}
+
+priv fn dataset_from_json(j: DatasetJson) -> DatasetMetadata {
+    let out = DatasetMetadata { location: j.location.clone(), description: j.description.clone(), friendly_name: j.friendlyName.clone(), labels: sorted_labels(j.labels), created: time_from_ms(j.creationTime), etag: j.etag.clone() }
+    let ms: i64 = std.text.parse_i64(j.defaultTableExpirationMs) ?? 0
+    if ms > 0 && ms < 9_223_372_036_854 { out.default_table_expiration = .Some(std.time.Duration { ns: ms * 1_000_000 }) }
+    out
+}
+
+priv fn sorted_labels(labels: std.Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in labels.entries() { out.push((k.clone(), v.clone())) }
+    out.sort()
+    out
+}
+
+priv fn changes_json(changes: MetadataToUpdate) -> str {
+    let fields: Vec<(str, str)> = []
+    if changes.description is .Some(x) { fields.push(("description", quoted(x))) }
+    if changes.friendly_name is .Some(x) { fields.push(("friendlyName", quoted(x))) }
+    if changes.set_labels.len() + changes.delete_labels.len() > 0 {
+        let labels: Vec<(str, str)> = []
+        for l in changes.set_labels { labels.push((l.0.clone(), quoted(l.1))) }
+        for key in changes.delete_labels { labels.push((key.clone(), "null")) }
+        fields.push(("labels", object(labels.view_of())))
+    }
+    if changes.schema is .Some(x) { fields.push(("schema", object([("fields", schema_json(x.view_of()))]))) }
+    if changes.expires is .Some(x) { fields.push(("expirationTime", "\"${x.ns / 1_000_000}\"")) }
+    object(fields.view_of())
+}
+
+// ---- Tables ------------------------------------------------------------------------------
+
+/// One table. Costs nothing to make; whether it exists shows on first use.
+pub struct Table { priv client: view Client, priv project: str, priv dataset: str, priv id: str }
+
+pub fn Dataset.table(d: Dataset, id: str) -> Table { Table { client: d.client, project: d.project.clone(), dataset: d.id.clone(), id: id.clone() } }
+
+/// The name to use in a query, `project.dataset.table`, in backquotes.
+pub fn Table.sql_name(t: Table) -> str { "`${t.project}.${t.dataset}.${t.id}`" }
+
+/// How a table is split by time, which makes queries on a part of it cheaper.
+@derive(std.Eq, std.Show)
+pub struct TimePartitioning {
+    /// `DAY`, `HOUR`, `MONTH` or `YEAR`.
+    pub type: str = "DAY",
+    /// The column to go by; if empty, the time each row arrived.
+    pub field: str = "",
+    /// Delete each part once it is this old.
+    pub expiration: Option<std.time.Duration> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TableMetadata {
+    pub schema: Vec<FieldSchema> = [],
+    pub description: str = "",
+    pub friendly_name: str = "",
+    /// Sorted by key.
+    pub labels: Vec<(str, str)> = [],
+    /// When to delete it.
+    pub expires: Option<std.time.Timestamp> = .None,
+    pub time_partitioning: Option<TimePartitioning> = .None,
+    /// Columns to keep similar rows together by, up to four.
+    pub clustering: Vec<str> = [],
+    /// If set, this is a view that shows what the query finds.
+    pub view_query: str = "",
+    /// Not settable. Such as `TABLE` or `VIEW`.
+    pub type: str = "",
+    /// Not settable. Rows inserted a moment ago may not count yet.
+    pub num_rows: u64 = 0,
+    /// Not settable.
+    pub num_bytes: i64 = 0,
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+    /// Not settable. Changes whenever the settings do.
+    pub etag: str = "",
+}
+
+@derive(std.Json)
+priv struct TableJson {
+    tableReference: Option<TableReference> = .None,
+    schema: Option<SchemaJson> = .None,
+    description: str = "",
+    friendlyName: str = "",
+    labels: std.Map<str, str> = std.Map.new(),
+    expirationTime: str = "",
+    timePartitioning: Option<PartitioningJson> = .None,
+    clustering: Option<ClusteringJson> = .None,
+    view: Option<ViewJson> = .None,
+    type: str = "",
+    numRows: str = "",
+    numBytes: str = "",
+    creationTime: str = "",
+    etag: str = "",
+}
+
+@derive(std.Json)
+priv struct PartitioningJson { type: str = "", field: str = "", expirationMs: str = "" }
+
+@derive(std.Json)
+priv struct ClusteringJson { fields: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct ViewJson { query: str = "" }
+
+@derive(std.Json)
+priv struct TableList { tables: Vec<TableJson> = [], nextPageToken: str = "" }
+
+pub fn Table.create(t: Table, metadata: TableMetadata) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    check_name(t.project, "project")?
+    let fields: Vec<(str, str)> = [("tableReference", table_reference(t.project, t.dataset, t.id)?)]
+    if metadata.schema.len() > 0 { fields.push(("schema", object([("fields", schema_json(metadata.schema.view_of()))]))) }
+    if metadata.description.len() > 0 { fields.push(("description", quoted(metadata.description))) }
+    if metadata.friendly_name.len() > 0 { fields.push(("friendlyName", quoted(metadata.friendly_name))) }
+    if metadata.labels.len() > 0 { fields.push(("labels", labels_json(metadata.labels))) }
+    if metadata.expires is .Some(x) { fields.push(("expirationTime", "\"${x.ns / 1_000_000}\"")) }
+    if metadata.time_partitioning is .Some(p) {
+        let parts: Vec<(str, str)> = [("type", quoted(p.type))]
+        if p.field.len() > 0 { parts.push(("field", quoted(p.field))) }
+        if p.expiration is .Some(x) { parts.push(("expirationMs", "\"${x.ns / 1_000_000}\"")) }
+        fields.push(("timePartitioning", object(parts.view_of())))
+    }
+    if metadata.clustering.len() > 0 {
+        let names: Vec<str> = []
+        for c in metadata.clustering { names.push(quoted(c)) }
+        fields.push(("clustering", object([("fields", array(names.view_of()))])))
+    }
+    if metadata.view_query.len() > 0 { fields.push(("view", object([("query", quoted(metadata.view_query)), ("useLegacySql", "false")]))) }
+    let _ = call(t.client, .Post, "datasets/${t.dataset}/tables", object(fields.view_of()), false, t.project)?
+}
+
+pub fn Table.metadata(t: Table) -> TableMetadata needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    table_from_json(from_json<TableJson>(call(t.client, .Get, table_path(t)?, "", true, t.project)?)?)
+}
+
+/// Changes some settings and returns them all.
+pub fn Table.update(t: Table, changes: MetadataToUpdate) -> TableMetadata needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    table_from_json(from_json<TableJson>(call(t.client, .Patch, table_path(t)?, changes_json(changes), true, t.project)?)?)
+}
+
+/// Deletes the table and everything in it.
+pub fn Table.delete(t: Table) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { let _ = call(t.client, .Delete, table_path(t)?, "", false, t.project)? }
+
+/// The names of the dataset's tables and views.
+pub fn Dataset.tables(d: Dataset) -> Vec<str> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<str> = []
+    let token: str = ""
+    loop {
+        let list: TableList = from_json<TableList>(call(d.client, .Get, "${dataset_path(d)?}/tables${query_string([("pageToken", token)])}", "", true, d.project)?)?
+        for t in list.tables { if t.tableReference is .Some(r) { out.push(r.tableId.clone()) } }
+        if list.nextPageToken.len() == 0 { return out }
+        token = list.nextPageToken.clone()
+    }
+}
+
+/// Every row, in no particular order. Free, unlike a query. Does not work on views.
+pub fn Table.read(t: Table, page_size: u64 = 0) -> RowIterator needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let schema: Vec<FieldSchema> = t.metadata()?.schema.clone()
+    RowIterator { client: t.client, schema, path: "${table_path(t)?}/data", project: t.project.clone(), page_size }
+}
+
+priv fn table_path(t: Table) -> str fails { grpc.Status } {
+    check_name(t.project, "project")?
+    check_name(t.dataset, "dataset")?
+    check_name(t.id, "table")?
+    "datasets/${t.dataset}/tables/${t.id}"
+}
+
+priv fn table_from_json(j: TableJson) -> TableMetadata {
+    let out = TableMetadata {
+        description: j.description.clone(),
+        friendly_name: j.friendlyName.clone(),
+        labels: sorted_labels(j.labels),
+        expires: time_from_ms(j.expirationTime),
+        type: j.type.clone(),
+        num_rows: std.text.parse_u64(j.numRows) ?? 0,
+        num_bytes: std.text.parse_i64(j.numBytes) ?? 0,
+        created: time_from_ms(j.creationTime),
+        etag: j.etag.clone(),
+    }
+    if j.schema is .Some(s) { out.schema = fields_from_json(s.fields) }
+    if j.clustering is .Some(c) { out.clustering = c.fields.clone() }
+    if j.view is .Some(v) { out.view_query = v.query.clone() }
+    if j.timePartitioning is .Some(p) {
+        let ms: i64 = std.text.parse_i64(p.expirationMs) ?? 0
+        let expiration: Option<std.time.Duration> = if ms > 0 && ms < 9_223_372_036_854 { .Some(std.time.Duration { ns: ms * 1_000_000 }) } else { .None }
+        out.time_partitioning = .Some(TimePartitioning { type: p.type.clone(), field: p.field.clone(), expiration })
+    }
+    out
+}
+
+// ---- Inserting ---------------------------------------------------------------------------
+
+/// Adds rows to a table at once, without a query.
+pub struct Inserter {
+    /// Leave out rows that are not valid and insert the others. Otherwise one such row keeps every
+    /// row sent with it out.
+    pub skip_invalid_rows: bool = false,
+    /// Ignore values for columns the table does not have.
+    pub ignore_unknown_values: bool = false,
+    priv client: view Client,
+    priv project: str,
+    priv path: str,
+}
+
+pub fn Table.inserter(t: Table) -> Inserter fails { grpc.Status } { Inserter { client: t.client, project: t.project.clone(), path: "${table_path(t)?}/insertAll" } }
+
+@derive(std.Json)
+priv struct InsertReply { insertErrors: Vec<InsertError> = [] }
+
+@derive(std.Json)
+priv struct InsertError { index: u64 = 0, errors: Vec<ErrorProto> = [] }
+
+/// Inserts rows, each a list of column names and values, as in
+/// `ins.put([[("id", .Int64(1)), ("name", .String("Ada"))]])?`. They can be queried within
+/// seconds. Sent in several requests if there are many; if one fails, those before it stay. The
+/// error names the rows that were not valid.
+pub fn Inserter.put(ins: Inserter, rows: [Vec<(str, Value)>]) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let from: u64 = 0
+    let bytes: u64 = 0
+    let batch: Vec<str> = []
+    let seed: str = random_id()?
+    for i in 0..rows.len() {
+        // BigQuery uses the ID to drop rows it gets twice, should a request have to be repeated.
+        let text: str = object([("insertId", quoted("$seed-$i")), ("json", row_json(rows[i].view_of()))])
+        if batch.len() > 0 && (batch.len() >= MAX_INSERT_ROWS || bytes + text.len() > MAX_INSERT_BYTES) {
+            insert_batch(ins, batch.view_of(), from)?
+            batch.clear()
+            bytes = 0
+            from = i
+        }
+        bytes += text.len()
+        batch.push(text)
+    }
+    if batch.len() > 0 { insert_batch(ins, batch.view_of(), from)? }
+}
+
+priv fn insert_batch(ins: Inserter, batch: [str], from: u64) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let body: str = object([("skipInvalidRows", "${ins.skip_invalid_rows}"), ("ignoreUnknownValues", "${ins.ignore_unknown_values}"), ("rows", array(batch))])
+    let reply: InsertReply = from_json<InsertReply>(call(ins.client, .Post, ins.path, body, true, ins.project)?)?
+    let bad: u64 = 0
+    let first: str = ""
+    for e in reply.insertErrors {
+        // The others were only kept out by the bad ones.
+        for x in e.errors {
+            if x.reason == "stopped" { continue }
+            bad += 1
+            if first.len() == 0 { first = "row ${from + e.index}, counting from 0: ${x.location}: ${x.message}" }
+            break
+        }
+    }
+    if reply.insertErrors.len() > 0 { fail invalid(if bad > 1 { "$first (and ${bad - 1} more)" } else { first }) }
+}

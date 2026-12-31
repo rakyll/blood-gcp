@@ -1,0 +1,168 @@
+/// Auth tests. Everything is faked, so they run offline.
+namespace gcp_tests
+
+/// Made for these tests only; it opens nothing.
+priv const TEST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDRL+ISsM7xksAI\nbIZVpxYEH6H/czxe13ktaiBtvsmlzRNAVODjgdqgvsCzB+d6xdAL5dmFAL+EaNW2\nn50E3uUe/xlQS43oaQWE5xTv+3wO4FzVknmbU+ax3kOacDhG5vueOFVFuiOuGIvV\nZs4CFZKse9WRGOy98t1TWg6nxDtTaE3N4proLwJw14U/Mko76U3eakdi27yjP1mA\ngmfokXMXuRLdnevFrIs2usanv/cSIY9HP9KqDsksSlC6BmNENuLC1fSpe4Ti/vHJ\nNJ+EfeVYMbauxy1eNYgcKRtlF/AiOkDM6fzzGzfJBF6Eh7rzmBhQKoz14WsvxhRS\nz49nMh5vAgMBAAECggEBAInDFwdoGWFOW9kwX2eZGg6tJmqs4V00WkFmWuTreLEQ\nVVVQkKpDok+qUA2XbwKTs2eif5Xv4DC7OcODak0C3bGEHo+asmIUh+X2qPtCi3jg\nmUKtrBh3ML6CudLDhMxs4dhZEQ9Sfpzw3WY0xgbpXibphsR/val6f/ecn3os6UUL\ngxgXUzVRTQrDdpSfMB3KoVyrLJHW9A+lE54a6lopcOkNrD9LnCLkU0xzDHYYNJNH\nFAfYOSO7fAsk2C7x7N1LhkTa4kDbtz9pl+bazNa3UgcQ5JAGPrRNm2jDqQCY2yN5\n/8+xefu3pxUEW00GjbwaQHZoRQg0qD7ndTxAUjsqDQECgYEA64qtVR0qMzp+fcvC\n7zWWVMLVljQDRuP493l0P+7VARrU06dJ/R7Euxr7u/mUmoHjVMMRbY05sSeSj0g6\nfUeJoevEYoNVrGBXhny4eDAEgXjBy720BCxBu9lCyhJjJtdYeZSH3O+znUGE69Cm\nSGABkYUKgHFcXa+10HqszYHCRH8CgYEA41s0Qa9Hy/YkooV6z4khlMy8u9RuCf5U\nvceS+EG+qEHk7WBrBUuPFvLaXkhn8OxTEFamcOeQhyhZNnwIkOlQdvrXEZTE2sT8\naJdlBd4nP1hHRyJcMjId12wLpsH39IrdA3kxtvkAzrK0o53mUZUC+SW0mUFp3EWn\nFpnk482jbhECgYEA6XX0w846i7hIs+sI9gyJSs4q4cwAC33ewXvyi4PwQD4WAQtp\nPKgImuPt660/a72eU99dINa//iWZEMeooZAMjR+g8Xv3qPl9B2ILfaUqciH9BDKt\ngQ1UwhpgJuX+vPrpSOi9mXFE+HN+ijWu+0GdjFzvwcuan4mPjmppaPBaW4UCgYA0\n4F9U73kZPJPkoHqhjdkbjEpQvOUiud3njWTnDBNVeo3Nj2EUiDAtPCoBR4G1DKF8\n6UoodBKu/HlTLKGpYjnukgQ2+IyX/LxfbuZ16Obj2popNxqOKg26rkw/allKrIke\nZ69iSKMhb3qHmw+X5bodS+Gmywndyu1DWmNbf9YEoQKBgA6HGZ+XjP9i/xDMUogj\n9dM/s8UMlrZUjWf3HjaGEIFVs4de3VfadFuQ7BhiBeIJNWmWWI6oEUJ7uSCer0xZ\nsOJ9R0iIVYUj7PaEGK4IS4KDoUE/CAPihhQs3UOTIuJcR1XEYKSFEgV4WgUccrTV\nuUXs3AUP9r2pua3+SeILqE+l\n-----END PRIVATE KEY-----\n"
+
+priv const TOKEN_JSON: str = "{\"access_token\":\"tok-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+priv const USER_JSON: str = "{\"type\":\"authorized_user\",\"client_id\":\"id&1\",\"client_secret\":\"s\",\"refresh_token\":\"1//r\",\"quota_project_id\":\"billing\"}"
+
+priv fn service_json(token_uri: str) -> str {
+    let key: str = std.json.encode(TEST_KEY)
+    "{\"type\":\"service_account\",\"project_id\":\"proj\",\"client_email\":\"bot@proj.iam.gserviceaccount.com\",\"private_key_id\":\"kid-1\",\"private_key\":$key,\"token_uri\":\"$token_uri\"}"
+}
+
+priv fn test_key_der() -> Vec<u8> fails { std.Malformed } {
+    let body: str = ""
+    for line in TEST_KEY.split("\n") { if !line.starts_with("-") { body.push(line) } }
+    std.enc.base64_decode_vec(body, .Standard)?
+}
+
+priv fn body_text(req: http.ClientRequest) -> str {
+    match req.body { .Text { data } => data.clone(), _ => "" }
+}
+
+priv fn metadata_route(path: str, body: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    headers.append("Metadata-Flavor", "Google") ?? ()
+    http.StubRoute.ok(.Get, .Exact { path: "/computeMetadata/v1/$path" }, 200, move headers, std.bytes.of_str(body))
+}
+
+test "a gcloud login is exchanged for a token, which is reused until it nears expiry" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        http.ClientStubCtrl.on_post("/token", 200, TOKEN_JSON)
+        let c = auth.Credentials.from_json(USER_JSON)?
+        assert c.quota_project() == .Some("billing")
+        assert c.bearer()? == .Some("tok-1")
+        assert c.bearer()? == .Some("tok-1")
+        assert http.ClientStubCtrl.request_count() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://oauth2.googleapis.com/token"
+        assert body_text(sent[0]) == "grant_type=refresh_token&client_id=id%261&client_secret=s&refresh_token=1%2F%2Fr"
+        std.sys.Clock.Test.advance(std.time.seconds(3600 - 225 - 1))
+        let _ = c.bearer()?
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let _ = c.bearer()?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a working token outlives a temporary refresh failure, but not its own expiry" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        http.ClientStubCtrl.on_post("/token", 200, TOKEN_JSON)
+        let c = auth.Credentials.from_json(USER_JSON)?
+        let _ = c.bearer()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 503, "")
+        std.sys.Clock.Test.advance(std.time.seconds(3500))
+        assert c.bearer()? == .Some("tok-1")
+        assert http.ClientStubCtrl.request_count() == 4
+        std.sys.Clock.Test.advance(std.time.seconds(200))
+        let r = try c.bearer()
+        assert r is .Err(auth.Error.Unavailable { .. })
+    }
+}
+
+test "a refused login says why and is not repeated" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        http.ClientStubCtrl.on_post("/token", 400, "{\"error\":\"invalid_grant\",\"error_description\":\"Token has been revoked.\"}")
+        let c = auth.Credentials.from_json(USER_JSON)?
+        let r = try c.bearer()
+        assert r == .Err(auth.Error.Rejected { status: 400, detail: "invalid_grant: Token has been revoked." })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a service account key signs a request Google can verify" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        http.ClientStubCtrl.on_post("/token", 200, TOKEN_JSON)
+        let c = auth.Credentials.from_json(service_json("https://oauth2.googleapis.com/token"))?
+        assert c.project_id() == .Some("proj")
+        assert c.bearer()? == .Some("tok-1")
+        let body: str = body_text(http.ClientStubCtrl.requests()[0])
+        let lead: str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="
+        assert body.starts_with(lead)
+        let parts: Vec<str> = []
+        let signed: str = body[lead.len..body.len].clone()
+        for part in signed.split(".") { parts.push(part.clone()) }
+        assert parts.len() == 3
+        assert std.enc.base64_decode_vec(parts[0], .UrlNoPad)?.view_of() == b"{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"kid-1\"}"
+        assert std.enc.base64_decode_vec(parts[1], .UrlNoPad)?.view_of() == b"{\"iss\":\"bot@proj.iam.gserviceaccount.com\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"aud\":\"https://oauth2.googleapis.com/token\",\"iat\":1000,\"exp\":4600}"
+        let key = crypto.rsa.SecretKey.from_pkcs8_der(test_key_der()?.view_of())?
+        defer crypto.rsa.SecretKey.wipe(move key)
+        let signature = std.enc.base64_decode_vec(parts[2], .UrlNoPad)?
+        assert key.public_key()?.verify(.Pkcs1v15, .Sha256, "${parts[0]}.${parts[1]}", signature.view_of())?
+    }
+}
+
+test "a service account key is never sent to an unencrypted address" {
+    let r = try auth.Credentials.from_json(service_json("http://evil.example/token"))
+    assert r is .Err(auth.Error.BadFile { .. })
+}
+
+test "unusable credentials files are explained without repeating their contents" {
+    let bad = try auth.Credentials.from_json("secret-stuff", "/k.json")
+    assert bad is .Err(auth.Error.BadFile { path: "/k.json", detail: "it is not valid JSON" })
+    let missing = try auth.Credentials.from_json("{\"type\":\"authorized_user\"}", "/k.json")
+    assert missing is .Err(auth.Error.BadFile { path: "/k.json", detail: "it has no \"client_id\"" })
+    let other = try auth.Credentials.from_json("{\"type\":\"external_account\"}")
+    assert other is .Err(auth.Error.Unsupported { kind: "external_account" })
+}
+
+test "GOOGLE_APPLICATION_CREDENTIALS wins over the gcloud login" {
+    let env = std.sys.EnvMap.from([("GOOGLE_APPLICATION_CREDENTIALS", "/key.json"), ("HOME", "/home/me")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        std.sys.Fs.make_dir_all("/home/me/.config/gcloud")?
+        std.sys.write_text("/home/me/.config/gcloud/application_default_credentials.json", USER_JSON)?
+        std.sys.write_text("/key.json", service_json("https://oauth2.googleapis.com/token"))?
+        assert auth.Credentials.find_default()?.project_id() == .Some("proj")
+    }
+}
+
+test "the gcloud login is found, and project variables override the file" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/me"), ("GOOGLE_CLOUD_PROJECT", "mine")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        std.sys.Fs.make_dir_all("/home/me/.config/gcloud")?
+        std.sys.write_text("/home/me/.config/gcloud/application_default_credentials.json", USER_JSON)?
+        let c = auth.Credentials.find_default()?
+        assert c.project_id() == .Some("mine")
+        assert c.quota_project() == .Some("billing")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "on Google Cloud the machine's own account is used" {
+    let env = std.sys.EnvMap.from([("HOME", "/root")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        http.ClientStubCtrl.add_route(metadata_route("instance/service-accounts/default/token", TOKEN_JSON))
+        http.ClientStubCtrl.add_route(metadata_route("project/project-id", "vm-project"))
+        let c = auth.Credentials.find_default()?
+        assert c.project_id() == .Some("vm-project")
+        assert c.bearer()? == .Some("tok-1")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.starts_with("http://metadata.google.internal/")
+        assert sent[0].headers.get("Metadata-Flavor") == .Some("Google")
+    }
+}
+
+test "without credentials, the error says what to do" {
+    let env = std.sys.EnvMap.from([("HOME", "/root")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        let r = try auth.Credentials.find_default()
+        match r {
+            .Err(auth.Error.NotFound { detail }) => assert detail.contains("gcloud auth application-default login"),
+            _ => assert false,
+        }
+    }
+}
+
+test "a machine that merely answers to the metadata name is not trusted" {
+    let env = std.sys.EnvMap.from([("HOME", "/root")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(.empty()), crypto.awslc.Sys, crypto.awslc.Live } {
+        http.ClientStubCtrl.on_get("/computeMetadata/v1/instance/service-accounts/default/token", 200, TOKEN_JSON)
+        let r = try auth.Credentials.find_default()
+        assert r is .Err(auth.Error.NotFound { .. })
+    }
+}

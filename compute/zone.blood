@@ -1,0 +1,65 @@
+/// Zones, and what machines they offer.
+namespace compute
+
+@derive(std.Eq, std.Show)
+pub struct Zone {
+    /// Such as `europe-west1-b`.
+    pub name: str,
+    /// The region it is in, such as `europe-west1`.
+    pub location: str,
+    /// It is working normally.
+    pub up: bool,
+}
+
+/// The zones the project can use.
+pub fn Client.zones(c: Client) -> Vec<Zone> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Zone> = []
+    for text in pages(c, "projects/${c.project}/zones", "")? {
+        for j in from_json<ZoneList>(text)?.items { out.push(Zone { name: j.name.clone(), location: auth.internal.last_part(j.r#region), up: j.status == "UP" }) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ZoneList { items: Vec<ZoneJson> = [] }
+
+@derive(std.Json)
+priv struct ZoneJson { name: str = "", r#region: str = "", status: str = "" }
+
+@derive(std.Eq, std.Show)
+pub struct MachineType {
+    /// Such as `e2-micro`.
+    pub name: str,
+    pub description: str,
+    pub guest_cpus: u32,
+    pub memory_mb: u64,
+    /// `X86_64` or `ARM64`, if known. An image must match it.
+    pub architecture: str,
+}
+
+/// The machine types one zone offers.
+pub struct MachineTypes { priv at: Place }
+
+/// The machine types in `zone`, such as `europe-west1-b`.
+pub fn Client.machine_types(c: Client, zone: str) -> MachineTypes from { c } { MachineTypes { at: place(c, "zones/$zone", "machineTypes") } }
+
+pub fn MachineTypes.get(v: MachineTypes, name: str) -> MachineType needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { machinetype_from(fetch<MachineTypeJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn MachineTypes.list(v: MachineTypes, filter: str = "") -> Vec<MachineType> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<MachineType> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<MachineTypeList>(text)?.items { out.push(machinetype_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct MachineTypeList { items: Vec<MachineTypeJson> = [] }
+
+@derive(std.Json)
+priv struct MachineTypeJson { name: str = "", description: str = "", guestCpus: u32 = 0, memoryMb: u64 = 0, architecture: str = "" }
+
+priv fn machinetype_from(j: MachineTypeJson) -> MachineType {
+    MachineType { name: j.name.clone(), description: j.description.clone(), guest_cpus: j.guestCpus, memory_mb: j.memoryMb, architecture: j.architecture.clone() }
+}

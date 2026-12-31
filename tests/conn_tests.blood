@@ -1,0 +1,215 @@
+/// Connection tests against `testserver`, which uses Google's own Go gRPC library. Run them
+/// with `./test.sh`, which starts the server; without it they are skipped.
+namespace gcp_tests
+
+/// The test server's address from environment variable `name`.
+priv fn server(name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let address: Option<str> = std.sys.Env.var_non_empty(name)
+    if address is .None { std.sys.Stdio.eprintln("skipped: $name is not set; use ./test.sh") }
+    address
+}
+
+priv fn dial(address: str) -> auth.internal.Conn fails { grpc.Status } {
+    auth.internal.Conn.new(auth.internal.Endpoint.emulator(address)?, auth.Credentials.anonymous())?
+}
+
+priv fn text(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes.view_of()) }
+
+test "calls succeed and share one connection" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let before: str = text(c.unary("/test.Test/Peer", [])?)
+        for i in 0..50 { assert text(c.unary("/test.Test/Echo", "hello $i")?) == "hello $i" }
+        assert c.unary("/test.Test/Echo", [])?.len() == 0
+        assert text(c.unary("/test.Test/Peer", [])?) == before
+    }
+}
+
+test "the server sees the headers Google expects" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let options = auth.internal.CallOptions { headers: [("x-goog-request-params", "name=a%2Fb")] }
+        assert text(c.unary("/test.Test/Headers", "content-type user-agent x-goog-request-params authorization", options)?)
+            == "content-type=application/grpc\nuser-agent=blood-gcp/0.1.0\nx-goog-request-params=name=a%2Fb\nauthorization=\n"
+    }
+}
+
+test "messages far larger than the flow-control window go both ways" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let big: Vec<u8> = []
+        for i in 0u64..20_000_000 { big.push((i % 251).to_u8()) }
+        assert c.unary("/test.Test/Echo", big.view_of())? == big
+    }
+}
+
+test "a stream delivers every message in order, then its error" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let s = c.server_stream("/test.Test/Many", "200 100000 0")?
+        for i in 0u64..200 {
+            let .Some(m) = c.recv(s)? else { fail grpc.Status.internal("ended early at $i") }
+            assert m.len() == 100_000 && m[0] == i.to_u8() && m[99_999] == i.to_u8()
+        }
+        assert c.recv(s)? is .None
+        c.finish(s)
+
+        let bad = c.server_stream("/test.Test/Many", "3 10 10")?
+        for _ in 0..3 { assert c.recv(bad)? is .Some(_) }
+        let r = try c.recv(bad)
+        match r { .Err(status) => assert status.code is .Aborted, _ => assert false }
+        c.finish(bad)
+    }
+}
+
+test "an abandoned stream does not hold up other calls" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let unread: Vec<auth.internal.Stream> = []
+        for _ in 0..8 { unread.push(c.server_stream("/test.Test/Many", "100 1000000 0")?) }
+        assert text(c.unary("/test.Test/Echo", "hi")?) == "hi"
+        for s in unread { c.finish(s) }
+        assert text(c.unary("/test.Test/Echo", "hi again")?) == "hi again"
+    }
+}
+
+test "a two-way stream works, and the server may end it" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let s = c.start("/test.Test/Chat")?
+        for i in 0..20 {
+            c.send(s, "m$i", false)?
+            let .Some(m) = c.recv(s)? else { fail grpc.Status.internal("ended early") }
+            assert text(m) == "m$i"
+        }
+        c.send(s, "last", true)?
+        assert c.recv(s)? is .Some(_)
+        assert c.recv(s)? is .None
+        c.finish(s)
+        c.finish(s)
+
+        let t = c.start("/test.Test/Chat")?
+        c.send(t, "bye", false)?
+        let r = try c.recv(t)
+        match r { .Err(status) => assert status.code is .Aborted, _ => assert false }
+        let again = try c.send(t, "more", false)
+        assert again is .Err(_)
+        c.finish(t)
+    }
+}
+
+test "errors carry the server's code and message" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        match (try c.unary("/test.Test/Fail", "5 no such table: caf\u{e9}")) {
+            .Err(status) => { assert status.code is .NotFound; assert status.message == "no such table: caf\u{e9}" },
+            _ => assert false,
+        }
+    }
+}
+
+test "temporary errors are retried only when repeating is safe" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let id: u64 = std.sys.Clock.wall().ns.to_u64()
+        assert text(c.unary("/test.Test/Flaky", "a$id 2", auth.internal.CallOptions { idempotent: true })?) == "3"
+        match (try c.unary("/test.Test/Flaky", "b$id 2")) {
+            .Err(status) => assert status.code is .Unavailable,
+            _ => assert false,
+        }
+        assert text(c.unary("/test.Test/Flaky", "b$id 0")?) == "2"
+    }
+}
+
+test "a call that takes too long is stopped without harming the connection" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let before: str = text(c.unary("/test.Test/Peer", [])?)
+        let started: u64 = std.sys.Clock.now()
+        match (try c.unary("/test.Test/Sleep", "5000", auth.internal.CallOptions { timeout_ms: 200 })) {
+            .Err(status) => assert status.code is .DeadlineExceeded,
+            _ => assert false,
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+        assert text(c.unary("/test.Test/Peer", [])?) == before
+    }
+}
+
+test "a dropped connection is replaced" {
+    // Uses its own server, because `Cut` drops every connection the server has.
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER_CUT") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        for _ in 0..3 {
+            match (try c.unary("/test.Test/Cut", [])) {
+                .Err(status) => assert status.code is .Unavailable,
+                _ => assert false,
+            }
+            assert text(c.unary("/test.Test/Echo", "back")?) == "back"
+        }
+    }
+}
+
+test "the server saying goodbye loses no calls" {
+    // This server closes every connection after about a quarter of a second.
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_SERVER_AGING") else { return }
+        let c = dial(address)?
+        defer auth.internal.Conn.close(move c)
+        let long = c.start("/test.Test/Chat")?
+        let until: u64 = std.sys.Clock.now() + 2_000_000_000
+        let n: u64 = 0
+        let moves: u64 = 0
+        let last: str = ""
+        while std.sys.Clock.now() < until {
+            assert text(c.unary("/test.Test/Echo", "n$n")?) == "n$n"
+            if n % 100 == 0 {
+                c.send(long, "still here", false)?
+                assert c.recv(long)? is .Some(_)
+            }
+            let now_on: str = text(c.unary("/test.Test/Peer", [])?)
+            if now_on != last { moves += 1; last = now_on }
+            n += 1
+        }
+        c.finish(long)
+        assert moves >= 4
+    }
+}
+
+test "real credentials are never used without encryption" {
+    let r = try auth.internal.Conn.new(auth.internal.Endpoint.emulator("localhost:1")?, auth.Credentials.access_token("secret"))
+    match move r {
+        .Err(status) => assert status.code is .FailedPrecondition,
+        .Ok(c) => provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live } { auth.internal.Conn.close(move c); assert false },
+    }
+}
+
+test "a server that cannot be reached is reported within the deadline" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let c = dial("127.0.0.1:1")?
+        defer auth.internal.Conn.close(move c)
+        match (try c.unary("/test.Test/Echo", [], auth.internal.CallOptions { timeout_ms: 500 })) {
+            .Err(status) => assert status.code is .Unavailable,
+            _ => assert false,
+        }
+    }
+}

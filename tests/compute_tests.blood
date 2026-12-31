@@ -1,0 +1,220 @@
+/// The Compute Engine client against an imitation of Google's service, described in the Compute test
+/// server's `main.go`, since Google has no emulator for it. Run with `./test.sh`, which starts it;
+/// without it these tests are skipped.
+namespace gcp_tests
+
+priv const ZONE: str = "europe-west1-b"
+priv const DEBIAN: str = "projects/debian-cloud/global/images/family/debian-12"
+
+priv fn compute_at(address: str) -> compute.Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    compute.Client.new("p", compute.ClientConfig { credentials: .Some(auth.Credentials.anonymous()), endpoint: .Some("http://$address") })?
+}
+
+test "a machine comes back as it was asked for" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_COMPUTE") else { return }
+        let client = compute_at(address)?
+        defer compute.Client.close(move client)
+        let vms = client.instances(ZONE)
+        let want = compute.Instance {
+            name: "full", machine_type: "n1-standard-1", description: "a \"test\"", labels: [("a", "1"), ("b", "2")], metadata: [("k", "v\n"), ("startup-script", "#!/bin/sh")], tags: ["web", "db"],
+            disks: [
+                compute.AttachedDisk { boot: true, auto_delete: true, initialize: .Some(compute.NewDisk { source_image: DEBIAN, size_gb: 20, type: "pd-ssd", name: "full-boot", labels: [("l", "x")] }) },
+                compute.AttachedDisk { scratch: true, auto_delete: true, device_name: "fast", initialize: .Some(compute.NewDisk { type: "local-ssd" }) },
+            ],
+            network_interfaces: [compute.NetworkInterface { subnetwork: "regions/europe-west1/subnetworks/default", network_ip: "10.132.0.9", access_configs: [compute.AccessConfig { nat_ip: "203.0.113.50" }] }],
+            service_accounts: [compute.ServiceAccount { email: "default" }], accelerators: [compute.Accelerator { type: "nvidia-tesla-t4", count: 2 }],
+            scheduling: compute.Scheduling { spot: true, delete_on_termination: true, terminate_on_maintenance: true, max_run_duration: .Some(std.time.seconds(3_600)) },
+            can_ip_forward: true, hostname: "full.example.com", min_cpu_platform: "Intel Skylake",
+        }
+        let op = vms.insert(want)?
+        assert op.name().starts_with("operation-") && code_of(try vms.get("full")) is .Some(.NotFound)
+        op.wait()?
+        op.wait()?
+        assert op.poll()?
+        let got = vms.get("full")?
+        assert got.id > 0 && got.zone == ZONE && got.status is .Running && got.created == .Some(std.time.parse_rfc3339("2024-01-02T11:04:05.678Z")?) && got.last_started is .Some(_) && got.last_stopped is .None
+        assert got.disks == [
+            compute.AttachedDisk { source: "projects/p/zones/europe-west1-b/disks/full-boot", boot: true, auto_delete: true, device_name: "persistent-disk-0", size_gb: 20 },
+            compute.AttachedDisk { scratch: true, auto_delete: true, device_name: "fast" },
+        ]
+        let same = got.clone()
+        same.id = 0
+        same.zone = ""
+        same.status = .Unknown
+        same.created = .None
+        same.last_started = .None
+        same.disks = want.disks.clone()
+        want.network_interfaces[0].subnetwork = "projects/p/regions/europe-west1/subnetworks/default"
+        assert same == want
+        let disk = client.disks(ZONE).get("full-boot")?
+        assert disk.size_gb == 20 && disk.type == "pd-ssd" && disk.labels == [("l", "x")] && disk.users == ["projects/p/zones/europe-west1-b/instances/full"]
+        vms.delete("full")?.wait()?
+        assert code_of(try vms.get("full")) is .Some(.NotFound) && code_of(try client.disks(ZONE).get("full-boot")) is .Some(.NotFound)
+    }
+}
+
+test "a machine can be stopped, changed and started" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_COMPUTE") else { return }
+        let client = compute_at(address)?
+        defer compute.Client.close(move client)
+        let vms = client.instances(ZONE)
+        vms.insert(compute.Instance { name: "life", disks: [compute.boot_disk(DEBIAN)] })?.wait()?
+        let made = vms.get("life")?
+        assert made.machine_type == "e2-medium" && made.network_interfaces == [compute.NetworkInterface { network: "projects/p/global/networks/default", network_ip: "10.0.0.2" }]
+        assert made.scheduling == (compute.Scheduling {}) && made.disks.len() == 1 && made.disks[0].auto_delete && made.disks[0].boot
+        assert code_of(try vms.start("life")) is .Some(.FailedPrecondition)
+        vms.reset("life")?.wait()?
+        vms.suspend("life")?.wait()?
+        assert vms.get("life")?.status is .Suspended
+        vms.resume("life")?.wait()?
+        vms.stop("life")?.wait()?
+        assert vms.get("life")?.status is .Terminated
+        vms.set_machine_type("life", "e2-micro")?.wait()?
+        vms.start("life")?.wait()?
+        let now = vms.get("life")?
+        assert now.status is .Running && now.machine_type == "e2-micro" && now.last_stopped is .Some(_)
+        let first = vms.serial_port_output("life")?
+        assert first.contents == "booting\nready\n" && vms.serial_port_output("life", first.next)? == compute.SerialPortOutput { contents: "", next: first.next }
+        vms.delete("life")?.wait()?
+    }
+}
+
+test "a machine's labels, metadata, tags and disks can be changed" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_COMPUTE") else { return }
+        let client = compute_at(address)?
+        defer compute.Client.close(move client)
+        let vms = client.instances(ZONE)
+        let vm = vms.insert(compute.Instance { name: "change", disks: [compute.boot_disk(DEBIAN, 30)] })?
+        let more = client.disks(ZONE).insert(compute.Disk { name: "extra", size_gb: 5 })?
+        vm.wait()?
+        more.wait()?
+        for round in ["1", "2"] {
+            let labels = vms.set_labels("change", [("r", round.clone())])?
+            let metadata = vms.set_metadata("change", [("z", round.clone()), ("a", "")])?
+            let tags = vms.set_tags("change", ["t$round"])?
+            labels.wait()?
+            metadata.wait()?
+            tags.wait()?
+            let now = vms.get("change")?
+            assert now.labels == [("r", round.clone())] && now.metadata == [("a", ""), ("z", round.clone())] && now.tags == ["t$round"]
+        }
+        vms.set_labels("change", [])?.wait()?
+        vms.set_deletion_protection("change", true)?.wait()?
+        assert vms.get("change")?.labels.len() == 0 && vms.get("change")?.deletion_protection
+        assert code_of(try vms.delete("change")) is .Some(.FailedPrecondition)
+        vms.set_deletion_protection("change", false)?.wait()?
+
+        assert code_of(try vms.attach_disk("change", compute.AttachedDisk {})) is .Some(.InvalidArgument)
+        vms.attach_disk("change", compute.AttachedDisk { source: "extra", device_name: "data", read_only: true })?.wait()?
+        let disks = vms.get("change")?.disks.clone()
+        assert disks.len() == 2 && disks[0].size_gb == 30 && disks[1] == compute.AttachedDisk { source: "projects/p/zones/europe-west1-b/disks/extra", device_name: "data", read_only: true, size_gb: 5 }
+        vms.detach_disk("change", "data")?.wait()?
+        assert vms.get("change")?.disks.len() == 1 && code_of(try vms.detach_disk("change", "data")) is .Some(.InvalidArgument)
+        vms.delete("change")?.wait()?
+    }
+}
+
+test "machines can be listed, and failures say why" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_COMPUTE") else { return }
+        let client = compute_at(address)?
+        defer compute.Client.close(move client)
+        let here = client.instances("us-central1-a")
+        let there = client.instances("us-central1-b")
+        for name in ["a", "b", "c"] { here.insert(compute.Instance { name: name.clone(), disks: [compute.boot_disk(DEBIAN)], labels: [("list", "yes")] })?.wait()? }
+        there.insert(compute.Instance { name: "d", disks: [compute.boot_disk(DEBIAN)], labels: [("list", "yes")] })?.wait()?
+        let names: Vec<str> = []
+        for vm in here.list()? { names.push(vm.name.clone()) }
+        assert names == ["a", "b", "c"] && here.list("name=b")?.len() == 1 && here.list("name=x")?.len() == 0
+        let all: Vec<str> = []
+        for vm in client.aggregated_instances("labels.list=yes")? { all.push("${vm.zone}/${vm.name}") }
+        all.sort()
+        assert all == ["us-central1-a/a", "us-central1-a/b", "us-central1-a/c", "us-central1-b/d"]
+
+        assert code_of(try here.insert(compute.Instance { name: "a", disks: [compute.boot_disk(DEBIAN)] })) is .Some(.AlreadyExists)
+        assert code_of(try here.insert(compute.Instance { name: "nodisk" })) is .Some(.InvalidArgument)
+        let doomed = here.insert(compute.Instance { name: "doomed", disks: [compute.boot_disk(DEBIAN)] })?
+        for _ in 0..2 { assert (try doomed.wait()) is .Err(err) && err.code is .ResourceExhausted && err.message.contains("enough resources") }
+        assert code_of(try here.get("../x")) is .Some(.InvalidArgument) && code_of(try client.instances("a/b").list()) is .Some(.InvalidArgument) && code_of(try here.delete("")) is .Some(.InvalidArgument)
+        assert code_of(try here.insert(compute.Instance { name: "x", scheduling: compute.Scheduling { delete_on_termination: true } })) is .Some(.InvalidArgument)
+    }
+}
+
+test "disks, snapshots and images can be made from each other" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_COMPUTE") else { return }
+        let client = compute_at(address)?
+        defer compute.Client.close(move client)
+        let disks = client.disks(ZONE)
+        disks.insert(compute.Disk { name: "data", size_gb: 10, type: "pd-balanced", description: "d", labels: [("k", "v")], source_image: DEBIAN })?.wait()?
+        let made = disks.get("data")?
+        assert made.type == "pd-balanced" && made.description == "d" && made.labels == [("k", "v")] && made.source_image == DEBIAN && made.status == "READY" && made.zone == ZONE && made.users.len() == 0
+        assert code_of(try disks.resize("data", 5)) is .Some(.InvalidArgument)
+        disks.resize("data", 50)?.wait()?
+        disks.create_snapshot("data", compute.Snapshot { name: "snap", labels: [("s", "1")], storage_locations: ["eu"] })?.wait()?
+        let snap = client.snapshots().get("snap")?
+        assert snap.disk_size_gb == 50 && snap.source_disk == "projects/p/zones/europe-west1-b/disks/data" && snap.storage_bytes == 5_000_000_000 && snap.storage_locations == ["eu"] && snap.labels == [("s", "1")]
+        disks.insert(compute.Disk { name: "copy", source_snapshot: "snap" })?.wait()?
+        assert disks.get("copy")?.source_snapshot == "projects/p/global/snapshots/snap" && disks.list("name=copy")?.len() == 1
+
+        let images = client.images()
+        let one = images.insert(compute.Image { name: "img-1", family: "img", source_snapshot: "snap" })?
+        one.wait()?
+        images.insert(compute.Image { name: "img-2", family: "img", source_disk: "zones/europe-west1-b/disks/data" })?.wait()?
+        let newest = images.get_from_family("img")?
+        assert newest.name == "img-2" && newest.self_link == "projects/p/global/images/img-2" && newest.architecture == "X86_64" && newest.source_disk == "projects/p/zones/europe-west1-b/disks/data"
+        assert images.list()?.len() == 2
+        for name in ["img-1", "img-2"] { images.delete(name)?.wait()? }
+        client.snapshots().delete("snap")?.wait()?
+        assert client.snapshots().list()?.len() == 0
+        for name in ["data", "copy"] { disks.delete(name)?.wait()? }
+
+        let debian = client.images("debian-cloud")
+        assert debian.get_from_family("debian-12")?.name == "debian-12-v2" && debian.get("debian-12-v3")?.deprecated && debian.list()?.len() == 3
+        assert code_of(try debian.get_from_family("nope")) is .Some(.NotFound) && code_of(try debian.delete("debian-12-v1")) is .Some(.InvalidArgument)
+    }
+}
+
+test "firewall rules and addresses can be managed, and networks and zones read" {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_COMPUTE") else { return }
+        let client = compute_at(address)?
+        defer compute.Client.close(move client)
+        let rules = client.firewalls()
+        let web = compute.Firewall { name: "web", description: "d", allowed: [compute.Protocol { name: "tcp", ports: ["80", "8000-9000"] }, compute.Protocol { name: "icmp" }], source_ranges: ["0.0.0.0/0"], source_tags: ["s"], target_tags: ["web"], priority: 0 }
+        rules.insert(web)?.wait()?
+        let got = rules.get("web")?
+        assert got.id > 0 && got.network == "projects/p/global/networks/default" && got.allowed == web.allowed && got.source_ranges == web.source_ranges && got.source_tags == ["s"] && got.target_tags == ["web"] && got.priority == 0 && got.direction is .Ingress && !got.disabled
+        rules.update(compute.Firewall { name: "web", direction: .Egress, denied: [compute.Protocol { name: "all" }], destination_ranges: ["10.0.0.0/8"], disabled: true })?.wait()?
+        let now = rules.get("web")?
+        assert now.direction is .Egress && now.disabled && now.allowed.len() == 0 && now.denied == [compute.Protocol { name: "all" }] && now.destination_ranges == ["10.0.0.0/8"] && now.priority == 1_000
+        // Google would take it to mean the whole internet.
+        assert code_of(try rules.insert(compute.Firewall { name: "open", allowed: [compute.Protocol { name: "tcp" }] })) is .Some(.InvalidArgument)
+        assert code_of(try rules.insert(compute.Firewall { name: "none", source_ranges: ["0.0.0.0/0"] })) is .Some(.InvalidArgument)
+        rules.delete("web")?.wait()?
+        assert rules.list()?.len() == 0
+
+        let addresses = client.addresses("europe-west1")
+        addresses.insert(compute.Address { name: "ip", description: "d" })?.wait()?
+        let ip = addresses.get("ip")?
+        assert ip.address == "203.0.113.9" && ip.status == "RESERVED" && ip.location == "europe-west1"
+        client.addresses().insert(compute.Address { name: "ip", address: "203.0.113.10" })?.wait()?
+        assert client.addresses().list()?.len() == 1 && client.addresses().get("ip")?.location == ""
+        addresses.delete("ip")?.wait()?
+        client.addresses().delete("ip")?.wait()?
+
+        assert client.zones()? == [
+            compute.Zone { name: "europe-west1-b", location: "europe-west1", up: true }, compute.Zone { name: "europe-west1-c", location: "europe-west1", up: true }, compute.Zone { name: "us-east1-b", location: "us-east1", up: false },
+        ]
+        let types = client.machine_types(ZONE)
+        assert types.list()?.len() == 3 && types.get("t2a-standard-1")? == compute.MachineType { name: "t2a-standard-1", description: "d", guest_cpus: 2, memory_mb: 1_024, architecture: "ARM64" }
+        let network = client.networks().get("default")?
+        assert network.auto_create_subnetworks && network.id == std.u64.MAX && client.networks().list()? == [network.clone()]
+        let subnet = client.subnetworks("europe-west1").get("default")?
+        assert network.subnetworks == [subnet.self_link] && subnet.ip_cidr_range == "10.132.0.0/20" && subnet.private_ip_google_access
+    }
+}

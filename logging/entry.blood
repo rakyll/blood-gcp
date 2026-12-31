@@ -1,0 +1,285 @@
+/// What a log entry holds.
+namespace logging
+
+/// How serious an entry is, from least to most.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum Severity {
+    /// Not said.
+    Default,
+    Debug,
+    Info,
+    Notice,
+    Warning,
+    Error,
+    Critical,
+    Alert,
+    Emergency,
+}
+
+/// What an entry says.
+@derive(std.Eq, std.Show)
+pub enum Payload {
+    Text(str),
+    /// A JSON object as text, whose fields can be searched for. `std.json.encode` makes one of a
+    /// struct with `@derive(std.Json)`. Whole numbers above 2^53 lose digits.
+    Json(str),
+    /// Only read, never written. What Google's own services log, such as audit logs. It is the
+    /// address of its type, and its encoded bytes.
+    Proto(str, Vec<u8>),
+}
+
+/// One log entry. [[text_entry]] and [[json_entry]] make simple ones.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub payload: Payload = .Text(""),
+    pub severity: Severity = .Default,
+    /// When it happened; by default when it is logged.
+    pub timestamp: Option<std.time.Timestamp> = .None,
+    pub labels: Vec<(str, str)> = [],
+    /// Google drops entries with the same ID and timestamp in the same log. Chosen for you if empty.
+    pub insert_id: str = "",
+    /// The HTTP request the entry is about.
+    pub http_request: Option<HttpRequest> = .None,
+    /// The long-running operation the entry is part of.
+    pub operation: Option<Operation> = .None,
+    /// Such as `projects/my-project/traces/06796866738c859f2f19b7cfb3214824`.
+    pub trace: str = "",
+    pub span_id: str = "",
+    pub trace_sampled: bool = false,
+    pub source_location: Option<SourceLocation> = .None,
+    /// Where it came from; if not given, what the logger's config says.
+    pub resource: Option<Resource> = .None,
+    /// The ID of its log, such as `my-log`. Only set when reading.
+    pub log_id: str = "",
+    /// When Google received it. Only set when reading.
+    pub received: Option<std.time.Timestamp> = .None,
+}
+
+/// An entry that is a line of text.
+pub fn text_entry(severity: Severity, text: str) -> Entry { Entry { severity, payload: .Text(text.clone()) } }
+
+/// An entry that is a JSON object, given as text.
+pub fn json_entry(severity: Severity, json: str) -> Entry { Entry { severity, payload: .Json(json.clone()) } }
+
+/// What produced an entry, such as `gce_instance` or `cloud_run_revision`, and which one. The
+/// labels each type needs are at https://cloud.google.com/logging/docs/api/v2/resource-list.
+@derive(std.Eq, std.Show)
+pub struct Resource {
+    pub type: str,
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    pub method: str = "",
+    pub url: str = "",
+    /// Zero if unknown, as below.
+    pub status: u16 = 0,
+    pub request_size: i64 = 0,
+    pub response_size: i64 = 0,
+    pub user_agent: str = "",
+    pub remote_ip: str = "",
+    pub server_ip: str = "",
+    pub referer: str = "",
+    /// Such as `HTTP/2`.
+    pub protocol: str = "",
+    /// How long it took to answer.
+    pub latency: Option<std.time.Duration> = .None,
+    pub cache_hit: bool = false,
+}
+
+/// Ties together the entries of one operation.
+@derive(std.Eq, std.Show)
+pub struct Operation {
+    pub id: str,
+    /// What runs it, such as `github.com/me/my-app`.
+    pub producer: str = "",
+    /// This is its first entry.
+    pub first: bool = false,
+    /// This is its last entry.
+    pub last: bool = false,
+}
+
+/// The place in a program that logged an entry.
+@derive(std.Eq, std.Show)
+pub struct SourceLocation {
+    pub file: str = "",
+    pub line: i64 = 0,
+    pub function: str = "",
+}
+
+// ---- To and from messages ----------------------------------------------------------------
+
+/// Leaves out the log's name, and the time and ID if not given.
+priv fn entry_to_proto(e: Entry) -> googleapis.logging.v2.LogEntry fails { grpc.Status } {
+    let out = googleapis.logging.v2.LogEntry { severity: severity_to_proto(e.severity), insert_id: e.insert_id.clone(), trace: e.trace.clone(), span_id: e.span_id.clone(), trace_sampled: e.trace_sampled }
+    out.payload = match e.payload {
+        .Text(x) => .Some(.TextPayload(x.clone())),
+        .Json(x) => .Some(.JsonPayload(struct_from_json(x)?)),
+        .Proto(_, _) => fail invalid("an entry of Google's own cannot be written"),
+    }
+    if e.timestamp is .Some(t) { out.timestamp = .Some(time_to_proto(t)) }
+    for l in e.labels { out.labels.push(googleapis.logging.v2.LogEntry_LabelsEntry { key: l.0.clone(), value: l.1.clone() }) }
+    if e.resource is .Some(r) { out.resource = .Some(resource_to_proto(r)) }
+    if e.http_request is .Some(r) {
+        let latency: Option<googleapis.protobuf.Duration> = if r.latency is .Some(d) { .Some(googleapis.protobuf.Duration { seconds: d.ns / 1_000_000_000, nanos: (d.ns % 1_000_000_000).to_i32() }) } else { .None }
+        out.http_request = .Some(googleapis.logging.r#type.HttpRequest {
+            request_method: r.method.clone(), request_url: r.url.clone(), status: r.status.to_i32(), request_size: r.request_size, response_size: r.response_size,
+            user_agent: r.user_agent.clone(), remote_ip: r.remote_ip.clone(), server_ip: r.server_ip.clone(), referer: r.referer.clone(), protocol: r.protocol.clone(),
+            latency, cache_hit: r.cache_hit, cache_lookup: r.cache_hit,
+        })
+    }
+    if e.operation is .Some(o) { out.operation = .Some(googleapis.logging.v2.LogEntryOperation { id: o.id.clone(), producer: o.producer.clone(), first: o.first, last: o.last }) }
+    if e.source_location is .Some(s) { out.source_location = .Some(googleapis.logging.v2.LogEntrySourceLocation { file: s.file.clone(), line: s.line, function: s.function.clone() }) }
+    out
+}
+
+priv fn entry_from_proto(pb: googleapis.logging.v2.LogEntry) -> Entry {
+    let out = Entry {
+        severity: severity_from_proto(pb.severity), timestamp: time_from_proto(pb.timestamp), received: time_from_proto(pb.receive_timestamp), insert_id: pb.insert_id.clone(),
+        trace: pb.trace.clone(), span_id: pb.span_id.clone(), trace_sampled: pb.trace_sampled, log_id: log_id(pb.log_name),
+    }
+    if pb.payload is .Some(p) {
+        out.payload = match p {
+            .TextPayload(x) => .Text(x.clone()),
+            .JsonPayload(x) => .Json(struct_to_json(x)),
+            .ProtoPayload(x) => .Proto(x.type_url.clone(), x.value.clone()),
+        }
+    }
+    for l in pb.labels { out.labels.push((l.key.clone(), l.value.clone())) }
+    out.labels.sort()
+    if pb.resource is .Some(r) {
+        let resource = Resource { type: r.r#type.clone() }
+        for l in r.labels { resource.labels.push((l.key.clone(), l.value.clone())) }
+        resource.labels.sort()
+        out.resource = .Some(resource)
+    }
+    if pb.http_request is .Some(r) {
+        let latency: Option<std.time.Duration> = if r.latency is .Some(d) && d.seconds >= 0 && d.seconds < 9_223_372_035 { .Some(std.time.Duration { ns: d.seconds * 1_000_000_000 + d.nanos.to_i64() }) } else { .None }
+        out.http_request = .Some(HttpRequest {
+            method: r.request_method.clone(), url: r.request_url.clone(), status: if r.status > 0 && r.status < 65_536 { r.status.to_u16() } else { 0 }, request_size: r.request_size, response_size: r.response_size,
+            user_agent: r.user_agent.clone(), remote_ip: r.remote_ip.clone(), server_ip: r.server_ip.clone(), referer: r.referer.clone(), protocol: r.protocol.clone(),
+            latency, cache_hit: r.cache_hit,
+        })
+    }
+    if pb.operation is .Some(o) { out.operation = .Some(Operation { id: o.id.clone(), producer: o.producer.clone(), first: o.first, last: o.last }) }
+    if pb.source_location is .Some(s) { out.source_location = .Some(SourceLocation { file: s.file.clone(), line: s.line, function: s.function.clone() }) }
+    out
+}
+
+priv fn resource_to_proto(r: Resource) -> googleapis.api.MonitoredResource {
+    let out = googleapis.api.MonitoredResource { r#type: r.type.clone() }
+    for l in r.labels { out.labels.push(googleapis.api.MonitoredResource_LabelsEntry { key: l.0.clone(), value: l.1.clone() }) }
+    out
+}
+
+priv fn severity_to_proto(s: Severity) -> googleapis.logging.r#type.LogSeverity {
+    match s {
+        .Default => .Default,
+        .Debug => .Debug,
+        .Info => .Info,
+        .Notice => .Notice,
+        .Warning => .Warning,
+        .Error => .Error,
+        .Critical => .Critical,
+        .Alert => .Alert,
+        .Emergency => .Emergency,
+    }
+}
+
+/// Google passes on whatever number it was given; one in between counts as the one below.
+priv fn severity_from_proto(s: googleapis.logging.r#type.LogSeverity) -> Severity {
+    let n: i32 = googleapis.logging.r#type.LogSeverity.to_i32(s)
+    if n >= 800 { .Emergency } else if n >= 700 { .Alert } else if n >= 600 { .Critical } else if n >= 500 { .Error } else if n >= 400 { .Warning } else if n >= 300 { .Notice } else if n >= 200 { .Info } else if n >= 100 { .Debug } else { .Default }
+}
+
+priv fn time_from_proto(t: Option<googleapis.protobuf.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(x) = t else { return .None }
+    // Years outside 1677 to 2262 do not fit.
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Timestamp { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}
+
+priv fn time_to_proto(t: std.time.Timestamp) -> googleapis.protobuf.Timestamp {
+    let nanos: i64 = t.ns % 1_000_000_000
+    let seconds: i64 = t.ns / 1_000_000_000
+    if nanos < 0 { nanos += 1_000_000_000; seconds -= 1 }
+    googleapis.protobuf.Timestamp { seconds, nanos: nanos.to_i32() }
+}
+
+// ---- JSON --------------------------------------------------------------------------------
+
+priv fn struct_from_json(text: str) -> googleapis.protobuf.Struct fails { grpc.Status } {
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch { err => fail invalid("the payload is not JSON: ${err.format()}") }
+    match value_from_json(v).kind {
+        .Some(.StructValue(x)) => x.clone(),
+        _ => fail invalid("a JSON payload must be an object"),
+    }
+}
+
+priv fn value_from_json(v: std.json.Value) -> googleapis.protobuf.Value {
+    let kind: googleapis.protobuf.Value_Kind = match v {
+        .Null => .NullValue(.NullValue),
+        .Bool { value } => .BoolValue(value),
+        .Number { .. } => .NumberValue(v.as_f64() ?? 0.0),
+        .Str { value } => .StringValue(value.clone()),
+        .List { items } => {
+            let out = googleapis.protobuf.ListValue {}
+            for i in 0..items.len() { out.values.push(value_from_json(items[i])) }
+            .ListValue(out)
+        },
+        .Object { keys, values } => {
+            let out = googleapis.protobuf.Struct {}
+            for i in 0..keys.len() { out.fields.push(googleapis.protobuf.Struct_FieldsEntry { key: keys[i].clone(), value: .Some(value_from_json(values[i])) }) }
+            .StructValue(out)
+        },
+    }
+    googleapis.protobuf.Value { kind: .Some(kind) }
+}
+
+/// With the fields sorted, since they come in any order.
+priv fn struct_to_json(s: googleapis.protobuf.Struct) -> str {
+    let fields: Vec<(str, str)> = []
+    for f in s.fields { fields.push((f.key.clone(), if f.value is .Some(v) { value_to_json(v) } else { "null" })) }
+    fields.sort()
+    let out: str = "{"
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(fields[i].0))
+        out.push(":")
+        out.push(fields[i].1)
+    }
+    out.push("}")
+    out
+}
+
+priv fn value_to_json(v: googleapis.protobuf.Value) -> str {
+    let .Some(kind) = v.kind else { return "null" }
+    match kind {
+        .NullValue(_) => "null",
+        .BoolValue(x) => if x { "true" } else { "false" },
+        // Every number travels as an f64, so 3 would otherwise come back as 3.0.
+        .NumberValue(x) => if x > -9_007_199_254_740_992.0 && x < 9_007_199_254_740_992.0 && x.to_i64().to_f64() == x { "${x.to_i64()}" } else { std.json.encode(x) },
+        .StringValue(x) => std.json.encode(x),
+        .StructValue(x) => struct_to_json(x),
+        .ListValue(x) => {
+            let out: str = "["
+            for i in 0..x.values.len() {
+                if i > 0 { out.push(",") }
+                out.push(value_to_json(x.values[i]))
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+test "JSON survives the trip" {
+    let text: str = "{\"a\":[1,-2.5,null,true,{}],\"b\":{\"c\":\"h\\\"é\\n\"},\"n\":9007199254740991,\"x\":0.001}"
+    assert std.json.Value.parse(struct_to_json(struct_from_json(text)?))? == std.json.Value.parse(text)?
+    assert struct_to_json(struct_from_json("{\"z\":0,\"a\":-1}")?) == "{\"a\":-1,\"z\":0}"
+    let huge = std.json.Value.parse(struct_to_json(struct_from_json("{\"x\":1e300}")?))?
+    assert huge.get_view("x") is .Some(x) && x.as_f64() == .Some(1e300)
+    for bad in ["", "[1]", "3", "{", "{\"a\":1} x"] { assert (try struct_from_json(bad)) is .Err(_) }
+}

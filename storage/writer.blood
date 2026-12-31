@@ -1,0 +1,218 @@
+/// Writing an object's contents.
+namespace storage
+
+/// Google takes at most this much data in one message.
+priv const MESSAGE_BYTES: u64 = 2_097_152
+/// Every part of an upload but the last must be a multiple of this.
+priv const QUANTUM: u64 = 262_144
+
+/// Writes a new object. Nothing appears in the bucket until [[Writer.close]] succeeds, so to
+/// give up, just stop using the writer.
+///
+/// An object larger than `chunk_size` is sent in chunks, and a chunk that fails temporarily is
+/// sent again. A smaller one is sent in a single request, which is repeated only with a
+/// `generation_match` or `does_not_exist` condition, since otherwise it could replace something
+/// newer. Checksums are always sent, so Google refuses damaged data.
+pub struct Writer {
+    /// Settable attributes of the new object. Change them before the first `write`. After a
+    /// successful `close` these are all the new object's attributes.
+    pub attrs: ObjectAttrs,
+    /// How much to hold in memory and send at a time; rounded up to a multiple of 256 KiB.
+    pub chunk_size: u64 = 16_777_216,
+    /// Such as `publicRead`.
+    pub predefined_acl: str = "",
+    /// Time allowed to send each chunk, counted again whenever some of it arrives. Zero means no
+    /// limit.
+    pub timeout_ms: u64 = 600_000,
+    priv object: ObjectHandle,
+    priv buffer: Vec<u8> = [],
+    /// The upload in progress, once there is more than one chunk.
+    priv upload_id: str = "",
+    /// How much Google has already stored; `buffer` starts there.
+    priv stored: u64 = 0,
+    /// The checksum of everything written.
+    priv sum: u32 = 0,
+    priv closed: bool = false,
+    priv failure: Option<grpc.Status> = .None,
+}
+
+/// Prepares to create or replace the object. Fails, if at all, on `write` or `close`.
+pub fn ObjectHandle.new_writer(o: ObjectHandle) -> Writer {
+    Writer { attrs: ObjectAttrs {}, object: same_object(o) }
+}
+
+/// Adds `data` to the object, sending it when a chunk is full.
+pub fn Writer.write(mut w: Writer, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if w.closed { fail grpc.Status.failed_precondition("this writer is closed") }
+    if w.failure is .Some(err) { fail err.clone() }
+    let chunk: u64 = chunk_bytes(w.chunk_size)
+    let at: u64 = 0
+    while at < data.len() {
+        // A full chunk waits until there is more, because the last one is sent differently.
+        if w.buffer.len() >= chunk { deliver(mut w, false)? }
+        let n: u64 = std.num.min<u64>(data.len() - at, chunk - w.buffer.len())
+        w.sum = std.hash.crc32c_from(w.sum, data[at..at + n])
+        w.buffer.push_bytes(data[at..at + n])
+        at += n
+    }
+}
+
+/// Sends what is left and creates the object. If this fails, the object was not created, unless
+/// the error is `.Unavailable` or `.DeadlineExceeded`, which leave it unknown.
+pub fn Writer.close(mut w: Writer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if w.closed { fail grpc.Status.failed_precondition("this writer is closed") }
+    w.closed = true
+    if w.failure is .Some(err) { fail err.clone() }
+    deliver(mut w, true)?
+}
+
+priv fn chunk_bytes(wanted: u64) -> u64 {
+    if wanted == 0 { QUANTUM } else { (wanted - 1) / QUANTUM * QUANTUM + QUANTUM }
+}
+
+/// Sends the buffer, keeping any error for later calls, since the upload cannot go on without it.
+priv fn deliver(mut w: Writer, last: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    try {
+        check_target(w.object)?
+        if last && w.upload_id.len() == 0 { send_whole(mut w)? } else { send_chunk(mut w, last)? }
+    } catch { err => { w.failure = .Some(err.clone()); fail err } }
+}
+
+/// Creates a small object in one request.
+priv fn send_whole(mut w: Writer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(w.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    loop {
+        try {
+            match send_once(w, true, deadline)? {
+                .Resource(pb) => { w.attrs = object_from_proto(pb); return },
+                .PersistedSize(_) => fail bad_reply("no object"),
+            }
+        } catch { err => {
+            if !repeatable_write(w.object.conds) || !worth_retrying(err) || !backoff.pause(deadline) { fail err }
+        } }
+    }
+}
+
+/// Sends one chunk of a resumable upload until Google has stored all of it.
+priv fn send_chunk(mut w: Writer, last: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let bucket: str = bucket_routing(w.object.bucket)
+    let deadline: u64 = auth.internal.deadline_after(w.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    if w.upload_id.len() == 0 {
+        // Creates nothing visible, so repeating it does no harm.
+        let request = googleapis.storage.v2.StartResumableWriteRequest { write_object_spec: .Some(spec_of(w)?) }
+        let bytes: Vec<u8> = call_by(w.object.client, "StartResumableWrite", request.encode().view_of(), bucket, true, deadline)?
+        let reply = decoded(try googleapis.storage.v2.StartResumableWriteResponse.decode(bytes.view_of(), wire_limits()))?
+        w.upload_id = reply.upload_id.clone()
+        if w.upload_id.len() == 0 { fail bad_reply("no upload") }
+    }
+    loop {
+        let before: u64 = w.stored
+        let trouble: Option<grpc.Status> = .None
+        try {
+            if settle(mut w, send_once(w, last, deadline)?, last)? { return }
+        } catch { err => {
+            if !worth_retrying(err) { fail err }
+            trouble = .Some(err)
+        } }
+        if trouble is .Some(err) {
+            if !backoff.pause(deadline) { fail err.clone() }
+            // Some of it may have arrived, even all of it.
+            let request = googleapis.storage.v2.QueryWriteStatusRequest { upload_id: w.upload_id.clone() }
+            let bytes: Vec<u8> = call_by(w.object.client, "QueryWriteStatus", request.encode().view_of(), bucket, true, deadline)?
+            let reply = decoded(try googleapis.storage.v2.QueryWriteStatusResponse.decode(bytes.view_of(), wire_limits()))?
+            let status: googleapis.storage.v2.WriteObjectResponse_WriteStatus = match reply.write_status {
+                .Some(.PersistedSize(n)) => .PersistedSize(n),
+                .Some(.Resource(pb)) => .Resource(pb.clone()),
+                // Zero, which is not sent.
+                .None => .PersistedSize(0),
+            }
+            if settle(mut w, status, last)? { return }
+        } else if w.stored == before && !backoff.pause(deadline) {
+            fail grpc.Status.deadline_exceeded("the server is not storing the data")
+        }
+        if w.stored > before {
+            deadline = auth.internal.deadline_after(w.timeout_ms)
+            backoff = auth.internal.Backoff.new()
+        }
+    }
+}
+
+/// Drops what Google has stored from the buffer. Returns whether this chunk is finished.
+priv fn settle(mut w: Writer, status: googleapis.storage.v2.WriteObjectResponse_WriteStatus, last: bool) -> bool fails { grpc.Status } {
+    match status {
+        .Resource(pb) => {
+            if !last { fail bad_reply("the upload ended early") }
+            w.attrs = object_from_proto(pb)
+            true
+        },
+        .PersistedSize(n) => {
+            if n < w.stored.to_i64() || n.to_u64() > w.stored + w.buffer.len() { fail bad_reply("$n bytes stored") }
+            w.buffer.drop_front(n.to_u64() - w.stored)
+            w.stored = n.to_u64()
+            !last && w.buffer.len() == 0
+        },
+    }
+}
+
+/// Sends the buffer in one `WriteObject` call.
+priv fn send_once(w: Writer, last: bool, deadline: u64) -> googleapis.storage.v2.WriteObjectResponse_WriteStatus
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = w.object.client
+    let options = call_options(bucket_routing(w.object.bucket), time_left(deadline)?)
+    let first: Option<googleapis.storage.v2.WriteObjectRequest_FirstMessage> =
+        if w.upload_id.len() > 0 { .Some(.UploadId(w.upload_id.clone())) } else { .Some(.WriteObjectSpec(spec_of(w)?)) }
+    let s: auth.internal.Stream = c.conn.with { mut conn => conn.start("${SERVICE}WriteObject", options)? }
+    defer c.conn.with { mut conn => conn.finish(s) }
+    let at: u64 = 0
+    loop {
+        let n: u64 = std.num.min<u64>(w.buffer.len() - at, MESSAGE_BYTES)
+        let end: bool = at + n == w.buffer.len()
+        let request = googleapis.storage.v2.WriteObjectRequest { first_message: first, write_offset: (w.stored + at).to_i64(), finish_write: last && end }
+        first = .None
+        if n > 0 {
+            let content: Vec<u8> = w.buffer.slice(at, at + n)
+            let crc32c: u32 = std.hash.crc32c(content.view_of())
+            request.data = .Some(.ChecksummedData(googleapis.storage.v2.ChecksummedData { content, crc32c: .Some(crc32c) }))
+        }
+        if last && end { request.object_checksums = .Some(googleapis.storage.v2.ObjectChecksums { crc32c: .Some(w.sum) }) }
+        let bytes: Vec<u8> = request.encode()
+        c.conn.with { mut conn => conn.send(s, bytes.view_of(), end)? }
+        at += n
+        if end { break }
+    }
+    let reply: Option<Vec<u8>> = c.conn.with { mut conn => conn.recv(s)? }
+    let .Some(b) = reply else { fail bad_reply("nothing at all") }
+    match decoded(try googleapis.storage.v2.WriteObjectResponse.decode(b.view_of(), wire_limits()))?.write_status {
+        .Some(status) => status.clone(),
+        .None => .PersistedSize(0),
+    }
+}
+
+priv fn spec_of(w: Writer) -> googleapis.storage.v2.WriteObjectSpec fails { grpc.Status } {
+    let o = w.object
+    let resource = object_to_proto(w.attrs)
+    resource.bucket = bucket_path(o.bucket)
+    resource.name = o.name.clone()
+    let m = generation_conditions(o.conds)?
+    googleapis.storage.v2.WriteObjectSpec {
+        resource: .Some(resource),
+        predefined_acl: w.predefined_acl.clone(),
+        if_generation_match: m.0,
+        if_generation_not_match: m.1,
+        if_metageneration_match: o.conds.metageneration_match,
+        if_metageneration_not_match: o.conds.metageneration_not_match,
+    }
+}

@@ -1,0 +1,82 @@
+/// Users of an instance's databases.
+namespace sql
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UserType {
+    /// It connects with a password.
+    BuiltIn,
+    /// A person's Google account.
+    IamUser,
+    /// A service account. For PostgreSQL its name lacks `.gserviceaccount.com`.
+    IamServiceAccount,
+    IamGroup,
+    /// Something this client does not know, or cannot create.
+    Other,
+}
+
+@derive(std.Eq, std.Show)
+pub struct User {
+    pub name: str,
+    /// For MySQL, where it may connect from. `%` is anywhere. Others leave it empty.
+    pub host: str = "",
+    pub type: UserType = .BuiltIn,
+    /// Roles of the database to give it. If empty, Google picks, which for users with a password can
+    /// be nearly all rights.
+    pub database_roles: Vec<str> = [],
+}
+
+/// The users of one instance.
+pub struct Users { priv client: view Client, priv instance: str }
+
+pub fn Client.users(c: Client, instance: str) -> Users from { c } { Users { client: c, instance: instance.clone() } }
+
+/// Creates a user. Only `.BuiltIn` ones have a password.
+pub fn Users.insert(v: Users, user: User, password: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if user.name.len() == 0 { fail invalid("the user needs a name") }
+    let kind: str = match user.type { .BuiltIn => "", .IamUser => "CLOUD_IAM_USER", .IamServiceAccount => "CLOUD_IAM_SERVICE_ACCOUNT", .IamGroup => "CLOUD_IAM_GROUP", .Other => fail invalid("this client cannot create such a user") }
+    if kind.len() > 0 && password.len() > 0 { fail invalid("only built-in users have a password") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", user.name)
+    auth.internal.put_text(mut f, "host", user.host)
+    auth.internal.put_text(mut f, "type", kind)
+    auth.internal.put_texts(mut f, "databaseRoles", user.database_roles)
+    auth.internal.put_text(mut f, "password", password)
+    change(v.client, .Post, "${instance_path(v.client, v.instance)?}/users", auth.internal.done(f))?
+}
+
+pub fn Users.list(v: Users) -> Vec<User> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<User> = []
+    for j in from_json<UserList>(read(v.client, "${instance_path(v.client, v.instance)?}/users")?)?.items { out.push(user_from(j)) }
+    out
+}
+
+/// Gives a user another password. For MySQL, `host` must be as [[Users.list]] tells.
+pub fn Users.set_password(v: Users, name: str, password: str, host: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if password.len() == 0 { fail invalid("the password is empty") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", name)
+    auth.internal.put_text(mut f, "host", host)
+    auth.internal.put_text(mut f, "password", password)
+    change(v.client, .Put, user_path(v, name, host)?, auth.internal.done(f))?
+}
+
+/// Deletes a user. For MySQL, `host` must be as [[Users.list]] tells.
+pub fn Users.delete(v: Users, name: str, host: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.client, .Delete, user_path(v, name, host)?)? }
+
+priv fn user_path(v: Users, name: str, host: str) -> str fails { grpc.Status } {
+    if name.len() == 0 { fail invalid("the user needs a name") }
+    "${instance_path(v.client, v.instance)?}/users${auth.internal.query_string([("name", name.clone()), ("host", host.clone())])}"
+}
+
+priv fn user_from(j: UserJson) -> User {
+    User {
+        name: j.name.clone(), host: j.host.clone(), database_roles: j.databaseRoles.clone(),
+        type: match j.type { "" | "BUILT_IN" => .BuiltIn, "CLOUD_IAM_USER" => .IamUser, "CLOUD_IAM_SERVICE_ACCOUNT" => .IamServiceAccount, "CLOUD_IAM_GROUP" => .IamGroup, _ => .Other },
+    }
+}
+
+@derive(std.Json)
+priv struct UserList { items: Vec<UserJson> = [] }
+
+@derive(std.Json)
+priv struct UserJson { name: str = "", host: str = "", type: str = "", databaseRoles: Vec<str> = [] }

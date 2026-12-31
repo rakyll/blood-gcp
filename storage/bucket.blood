@@ -1,0 +1,362 @@
+/// Buckets.
+namespace storage
+
+/// One bucket. Costs nothing to make; whether it exists shows on first use.
+pub struct BucketHandle {
+    priv client: view Client,
+    priv name: str,
+    priv conds: BucketConditions,
+}
+
+/// The bucket called `name`, such as `my-bucket`.
+pub fn Client.bucket(c: Client, name: str) -> BucketHandle from { c } {
+    BucketHandle { client: c, name: name.clone(), conds: BucketConditions {} }
+}
+
+pub fn BucketHandle.bucket_name(b: BucketHandle) -> str { b.name.clone() }
+
+/// What must hold for a call to go ahead; otherwise it fails with `.FailedPrecondition`.
+@derive(std.Eq, std.Show)
+pub struct BucketConditions {
+    pub metageneration_match: Option<i64> = .None,
+    pub metageneration_not_match: Option<i64> = .None,
+}
+
+/// The same bucket, with conditions on `attrs`, `update` and `delete`.
+pub fn BucketHandle.with_conditions(b: BucketHandle, conds: BucketConditions) -> BucketHandle {
+    BucketHandle { client: b.client, name: b.name.clone(), conds: conds.clone() }
+}
+
+/// A bucket's settings. [[BucketHandle.create]] uses those marked "settable".
+@derive(std.Eq, std.Show)
+pub struct BucketAttrs {
+    pub name: str = "",
+    /// Settable. Such as `US` or `EUROPE-WEST1`; Google's default is `US`.
+    pub location: str = "",
+    /// Such as `region`, `dual-region` or `multi-region`.
+    pub location_type: str = "",
+    /// Settable. The class of new objects, `STANDARD` (the default), `NEARLINE`, `COLDLINE` or
+    /// `ARCHIVE`.
+    pub storage_class: str = "",
+    /// Settable. Keeps old versions of objects.
+    pub versioning_enabled: bool = false,
+    /// Settable. Sorted by key.
+    pub labels: Vec<(str, str)> = [],
+    /// Settable. Rules that delete objects or change their class as they age.
+    pub lifecycle: Vec<LifecycleRule> = [],
+    /// Settable. Access is decided for the whole bucket, never object by object.
+    pub uniform_bucket_level_access: bool = false,
+    /// Settable. `enforced` forbids making anything public; `inherited` leaves that to the project.
+    pub public_access_prevention: str = "",
+    /// Settable. Whoever makes a request pays for it, not the bucket's owner.
+    pub requester_pays: bool = false,
+    /// Settable. New objects start with an event-based hold.
+    pub default_event_based_hold: bool = false,
+    pub created: Option<std.time.Timestamp> = .None,
+    pub updated: Option<std.time.Timestamp> = .None,
+    /// Changes whenever the settings do.
+    pub metageneration: i64 = 0,
+    pub etag: str = "",
+}
+
+/// Changes for [[BucketHandle.update]]. Anything left as `.None` stays as it is.
+@derive(std.Eq, std.Show)
+pub struct BucketAttrsToUpdate {
+    pub storage_class: Option<str> = .None,
+    pub versioning_enabled: Option<bool> = .None,
+    /// Labels to add or change. Others stay as they are.
+    pub set_labels: Vec<(str, str)> = [],
+    /// Keys of labels to remove.
+    pub delete_labels: Vec<str> = [],
+    /// Replaces every rule; an empty list removes them all.
+    pub lifecycle: Option<Vec<LifecycleRule>> = .None,
+    pub uniform_bucket_level_access: Option<bool> = .None,
+    pub public_access_prevention: Option<str> = .None,
+    pub requester_pays: Option<bool> = .None,
+    pub default_event_based_hold: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LifecycleRule { pub action: LifecycleAction, pub condition: LifecycleCondition }
+
+@derive(std.Eq, std.Show)
+pub enum LifecycleAction {
+    Delete,
+    /// The class to change to, such as `NEARLINE`.
+    SetStorageClass(str),
+    AbortIncompleteMultipartUpload,
+    /// An action this client does not know, by Google's name for it.
+    Other(str),
+}
+
+/// An object must meet every condition given, and at least one must be.
+@derive(std.Eq, std.Show)
+pub struct LifecycleCondition {
+    /// Zero applies to every object.
+    pub age_in_days: Option<i32> = .None,
+    pub created_before: Option<Date> = .None,
+    /// `true` for the live version, `false` for old versions, `.None` for either.
+    pub is_live: Option<bool> = .None,
+    pub num_newer_versions: Option<i32> = .None,
+    pub matches_prefix: Vec<str> = [],
+    pub matches_suffix: Vec<str> = [],
+    pub matches_storage_classes: Vec<str> = [],
+    pub days_since_custom_time: Option<i32> = .None,
+    pub custom_time_before: Option<Date> = .None,
+    pub days_since_noncurrent_time: Option<i32> = .None,
+    pub noncurrent_time_before: Option<Date> = .None,
+}
+
+/// A day in UTC.
+@derive(Copy, std.Eq, std.Show)
+pub struct Date { pub year: i32, pub month: i32, pub day: i32 }
+
+/// Creates the bucket in `project`. `attrs.name` is ignored.
+pub fn BucketHandle.create(b: BucketHandle, project: str, attrs: BucketAttrs = BucketAttrs {})
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_bucket(b.name)?
+    let pb = googleapis.storage.v2.Bucket {
+        project: "projects/$project",
+        location: attrs.location.clone(),
+        storage_class: attrs.storage_class.clone(),
+        default_event_based_hold: attrs.default_event_based_hold,
+    }
+    for label in attrs.labels { pb.labels.push(googleapis.storage.v2.Bucket_LabelsEntry { key: label.0.clone(), value: label.1.clone() }) }
+    if attrs.versioning_enabled { pb.versioning = .Some(googleapis.storage.v2.Bucket_Versioning { enabled: true }) }
+    if attrs.requester_pays { pb.billing = .Some(googleapis.storage.v2.Bucket_Billing { requester_pays: true }) }
+    if attrs.uniform_bucket_level_access || attrs.public_access_prevention.len() > 0 {
+        pb.iam_config = .Some(iam_to_proto(attrs.uniform_bucket_level_access, attrs.public_access_prevention))
+    }
+    if attrs.lifecycle.len() > 0 {
+        pb.lifecycle = .Some(lifecycle_to_proto(attrs.lifecycle)?)
+        // Google refuses rules without a location.
+        if pb.location.len() == 0 { pb.location = "US" }
+    }
+    let request = googleapis.storage.v2.CreateBucketRequest { parent: "projects/_", bucket: .Some(pb), bucket_id: b.name.clone() }
+    let _ = call(b.client, "CreateBucket", request.encode().view_of(), routing("project", "projects/$project"), true)?
+}
+
+/// Deletes the bucket, which must be empty.
+pub fn BucketHandle.delete(b: BucketHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_bucket(b.name)?
+    let request = googleapis.storage.v2.DeleteBucketRequest {
+        name: bucket_path(b.name),
+        if_metageneration_match: b.conds.metageneration_match,
+        if_metageneration_not_match: b.conds.metageneration_not_match,
+    }
+    let _ = call(b.client, "DeleteBucket", request.encode().view_of(), bucket_routing(b.name), true)?
+}
+
+pub fn BucketHandle.attrs(b: BucketHandle) -> BucketAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_bucket(b.name)?
+    let request = googleapis.storage.v2.GetBucketRequest {
+        name: bucket_path(b.name),
+        if_metageneration_match: b.conds.metageneration_match,
+        if_metageneration_not_match: b.conds.metageneration_not_match,
+        read_mask: mask(["*"]),
+    }
+    let bytes: Vec<u8> = call(b.client, "GetBucket", request.encode().view_of(), bucket_routing(b.name), true)?
+    bucket_from_proto(decoded(try googleapis.storage.v2.Bucket.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// Changes some settings and returns them all. Repeated after temporary errors only with a
+/// `metageneration_match` condition.
+pub fn BucketHandle.update(b: BucketHandle, changes: BucketAttrsToUpdate) -> BucketAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_bucket(b.name)?
+    let pb = googleapis.storage.v2.Bucket { name: bucket_path(b.name) }
+    let paths: Vec<str> = []
+    if changes.storage_class is .Some(x) { pb.storage_class = x.clone(); paths.push("storage_class") }
+    if changes.versioning_enabled is .Some(x) { pb.versioning = .Some(googleapis.storage.v2.Bucket_Versioning { enabled: x }); paths.push("versioning") }
+    if changes.requester_pays is .Some(x) { pb.billing = .Some(googleapis.storage.v2.Bucket_Billing { requester_pays: x }); paths.push("billing") }
+    if changes.default_event_based_hold is .Some(x) { pb.default_event_based_hold = x; paths.push("default_event_based_hold") }
+    if changes.lifecycle is .Some(rules) { pb.lifecycle = .Some(lifecycle_to_proto(rules)?); paths.push("lifecycle") }
+    if changes.uniform_bucket_level_access is .Some(_) || changes.public_access_prevention is .Some(_) {
+        pb.iam_config = .Some(iam_to_proto(changes.uniform_bucket_level_access ?? false, changes.public_access_prevention ?? ""))
+        if changes.uniform_bucket_level_access is .Some(_) { paths.push("iam_config.uniform_bucket_level_access") }
+        if changes.public_access_prevention is .Some(_) { paths.push("iam_config.public_access_prevention") }
+    }
+    for label in changes.set_labels {
+        pb.labels.push(googleapis.storage.v2.Bucket_LabelsEntry { key: label.0.clone(), value: label.1.clone() })
+        paths.push("labels.${label.0}")
+    }
+    // A label named in the mask but missing from the bucket is removed.
+    for key in changes.delete_labels { paths.push("labels.$key") }
+    if paths.len() == 0 { return b.attrs()? }
+
+    let request = googleapis.storage.v2.UpdateBucketRequest {
+        bucket: .Some(pb),
+        if_metageneration_match: b.conds.metageneration_match,
+        if_metageneration_not_match: b.conds.metageneration_not_match,
+        update_mask: mask(move paths),
+    }
+    let repeatable: bool = b.conds.metageneration_match is .Some(_)
+    let bytes: Vec<u8> = call(b.client, "UpdateBucket", request.encode().view_of(), bucket_routing(b.name), repeatable)?
+    bucket_from_proto(decoded(try googleapis.storage.v2.Bucket.decode(bytes.view_of(), wire_limits()))?)
+}
+
+// ---- Listing -----------------------------------------------------------------------------
+
+/// Gives a project's buckets one at a time. Made by [[Client.buckets]].
+pub struct BucketIterator {
+    /// Only buckets whose names start with this. Set it before the first `next`.
+    pub prefix: str = "",
+    priv client: view Client,
+    priv project: str,
+    /// The current page, last first.
+    priv items: Vec<BucketAttrs> = [],
+    priv page_token: str = "",
+    priv done: bool = false,
+}
+
+/// The buckets of `project`, as in `while buckets.next()? is .Some(attrs) { .. }`.
+pub fn Client.buckets(c: Client, project: str) -> BucketIterator from { c } {
+    BucketIterator { client: c, project: project.clone() }
+}
+
+/// The next bucket, or `.None` after the last.
+pub fn BucketIterator.next(mut it: BucketIterator) -> Option<BucketAttrs>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    loop {
+        if it.items.try_pop() is .Some(found) { return .Some(found) }
+        if it.done { return .None }
+        let parent: str = "projects/${it.project}"
+        let request = googleapis.storage.v2.ListBucketsRequest {
+            parent: parent.clone(),
+            page_token: it.page_token.clone(),
+            prefix: it.prefix.clone(),
+            read_mask: mask(["*"]),
+        }
+        let bytes: Vec<u8> = call(it.client, "ListBuckets", request.encode().view_of(), routing("project", parent), true)?
+        let reply = decoded(try googleapis.storage.v2.ListBucketsResponse.decode(bytes.view_of(), wire_limits()))?
+        for pb in reply.buckets { it.items.push(bucket_from_proto(pb)) }
+        it.items.reverse()
+        it.done = reply.next_page_token.len() == 0
+        it.page_token = reply.next_page_token.clone()
+    }
+}
+
+// ---- Conversions -------------------------------------------------------------------------
+
+priv fn bucket_path(name: str) -> str { "projects/_/buckets/$name" }
+
+priv fn bucket_routing(name: str) -> str { routing("bucket", bucket_path(name)) }
+
+priv fn short_name(path: str) -> str {
+    let prefix: str = "projects/_/buckets/"
+    if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+}
+
+priv fn check_bucket(name: str) fails { grpc.Status } {
+    if name.len() == 0 { fail invalid("the bucket name is empty") }
+}
+
+priv fn iam_to_proto(uniform: bool, prevention: str) -> googleapis.storage.v2.Bucket_IamConfig {
+    googleapis.storage.v2.Bucket_IamConfig {
+        uniform_bucket_level_access: .Some(googleapis.storage.v2.Bucket_IamConfig_UniformBucketLevelAccess { enabled: uniform }),
+        public_access_prevention: prevention.clone(),
+    }
+}
+
+priv fn date_from_proto(d: Option<googleapis.r#type.Date>) -> Option<Date> {
+    let .Some(x) = d else { return .None }
+    .Some(Date { year: x.year, month: x.month, day: x.day })
+}
+
+priv fn date_to_proto(d: Option<Date>) -> Option<googleapis.r#type.Date> {
+    let .Some(x) = d else { return .None }
+    .Some(googleapis.r#type.Date { year: x.year, month: x.month, day: x.day })
+}
+
+priv fn lifecycle_to_proto(rules: [LifecycleRule]) -> googleapis.storage.v2.Bucket_Lifecycle fails { grpc.Status } {
+    let out = googleapis.storage.v2.Bucket_Lifecycle {}
+    for r in rules {
+        // Google would refuse this too, but a rule that deletes everything is worth catching here.
+        if r.condition == (LifecycleCondition {}) { fail invalid("a lifecycle rule has no condition; for every object, set age_in_days to 0") }
+        let action = googleapis.storage.v2.Bucket_Lifecycle_Rule_Action {}
+        match r.action {
+            .Delete => action.r#type = "Delete",
+            .SetStorageClass(class) => { action.r#type = "SetStorageClass"; action.storage_class = class.clone() },
+            .AbortIncompleteMultipartUpload => action.r#type = "AbortIncompleteMultipartUpload",
+            .Other(name) => action.r#type = name.clone(),
+        }
+        let c = r.condition
+        out.rule.push(googleapis.storage.v2.Bucket_Lifecycle_Rule {
+            action: .Some(action),
+            condition: .Some(googleapis.storage.v2.Bucket_Lifecycle_Rule_Condition {
+                age_days: c.age_in_days,
+                created_before: date_to_proto(c.created_before),
+                is_live: c.is_live,
+                num_newer_versions: c.num_newer_versions,
+                matches_storage_class: c.matches_storage_classes.clone(),
+                days_since_custom_time: c.days_since_custom_time,
+                custom_time_before: date_to_proto(c.custom_time_before),
+                days_since_noncurrent_time: c.days_since_noncurrent_time,
+                noncurrent_time_before: date_to_proto(c.noncurrent_time_before),
+                matches_prefix: c.matches_prefix.clone(),
+                matches_suffix: c.matches_suffix.clone(),
+            }),
+        })
+    }
+    out
+}
+
+priv fn rule_from_proto(r: googleapis.storage.v2.Bucket_Lifecycle_Rule) -> LifecycleRule {
+    let action: LifecycleAction = .Other("")
+    if r.action is .Some(a) {
+        action = match a.r#type {
+            "Delete" => .Delete,
+            "SetStorageClass" => .SetStorageClass(a.storage_class.clone()),
+            "AbortIncompleteMultipartUpload" => .AbortIncompleteMultipartUpload,
+            _ => .Other(a.r#type.clone()),
+        }
+    }
+    let condition = LifecycleCondition {}
+    if r.condition is .Some(c) {
+        condition = LifecycleCondition {
+            age_in_days: c.age_days,
+            created_before: date_from_proto(c.created_before),
+            is_live: c.is_live,
+            num_newer_versions: c.num_newer_versions,
+            matches_prefix: c.matches_prefix.clone(),
+            matches_suffix: c.matches_suffix.clone(),
+            matches_storage_classes: c.matches_storage_class.clone(),
+            days_since_custom_time: c.days_since_custom_time,
+            custom_time_before: date_from_proto(c.custom_time_before),
+            days_since_noncurrent_time: c.days_since_noncurrent_time,
+            noncurrent_time_before: date_from_proto(c.noncurrent_time_before),
+        }
+    }
+    LifecycleRule { action, condition }
+}
+
+priv fn bucket_from_proto(pb: googleapis.storage.v2.Bucket) -> BucketAttrs {
+    let out = BucketAttrs {
+        name: if pb.bucket_id.len() > 0 { pb.bucket_id.clone() } else { short_name(pb.name) },
+        location: pb.location.clone(),
+        location_type: pb.location_type.clone(),
+        storage_class: pb.storage_class.clone(),
+        default_event_based_hold: pb.default_event_based_hold,
+        created: time_from_proto(pb.create_time),
+        updated: time_from_proto(pb.update_time),
+        metageneration: pb.metageneration,
+        etag: pb.etag.clone(),
+    }
+    if pb.versioning is .Some(v) { out.versioning_enabled = v.enabled }
+    if pb.billing is .Some(v) { out.requester_pays = v.requester_pays }
+    if pb.iam_config is .Some(iam) {
+        out.public_access_prevention = iam.public_access_prevention.clone()
+        if iam.uniform_bucket_level_access is .Some(u) { out.uniform_bucket_level_access = u.enabled }
+    }
+    if pb.lifecycle is .Some(l) { for r in l.rule { out.lifecycle.push(rule_from_proto(r)) } }
+    for label in pb.labels { out.labels.push((label.key.clone(), label.value.clone())) }
+    out.labels.sort()
+    out
+}

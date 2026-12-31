@@ -1,0 +1,357 @@
+/// Queries, their results, and jobs.
+namespace bigquery
+
+/// How long BigQuery may hold a request while a job is still running.
+priv const POLL_MS: u64 = 10_000
+
+/// Leaves the reply time to arrive before the request itself is given up.
+priv fn poll_ms(c: Client) -> u64 { if c.timeout_ms > 0 && c.timeout_ms / 2 < POLL_MS { c.timeout_ms / 2 } else { POLL_MS } }
+
+/// A value for `@name` in a query.
+@derive(std.Eq, std.Show)
+pub struct QueryParameter {
+    pub name: str,
+    pub value: Value,
+    /// The type, such as `INT64` or `ARRAY<STRING>`. Only needed for `Null` and for empty arrays.
+    pub kind: str = "",
+}
+
+/// What to do when a query's `destination` already exists.
+@derive(Copy, std.Eq, std.Show)
+pub enum WriteDisposition {
+    /// Fail if it holds anything.
+    WriteEmpty,
+    WriteAppend,
+    /// Replace what it holds.
+    WriteTruncate,
+}
+
+/// A query to run. Made by [[Client.query]]; set its fields, then call [[Query.read]].
+pub struct Query {
+    pub sql: str,
+    pub parameters: Vec<QueryParameter> = [],
+    /// The dataset of tables named without one.
+    pub default_dataset: str = "",
+    /// Where to run it, if not where the client's `location` says.
+    pub location: str = "",
+    /// Fail, at no cost, a query that would be billed for more than this.
+    pub maximum_bytes_billed: Option<i64> = .None,
+    pub use_query_cache: bool = true,
+    pub labels: Vec<(str, str)> = [],
+    /// Keep the results in this table, such as `my_dataset.my_table`.
+    pub destination: str = "",
+    pub write_disposition: WriteDisposition = .WriteEmpty,
+    /// How many rows to fetch at once. Zero leaves it to BigQuery.
+    pub page_size: u64 = 0,
+    priv client: view Client,
+}
+
+/// A query in GoogleSQL, such as "SELECT name FROM my_dataset.users WHERE id = @id".
+pub fn Client.query(c: Client, sql: str) -> Query from { c } { Query { sql: sql.clone(), client: c } }
+
+/// One row of results.
+@derive(std.Eq, std.Show)
+pub struct Row {
+    /// The columns' names. Those of a query may be empty or repeated.
+    pub names: Vec<str>,
+    pub values: Vec<Value>,
+}
+
+/// How many columns the row has.
+pub fn Row.size(r: Row) -> u64 { r.values.len() }
+
+/// The value of column `i`, counting from zero, as the type wanted, as in
+/// `let id: i64 = row.column(0)?`, or `row.column<Option<str>>(1)?` for one that may be `NULL`.
+pub fn Row.column<T: FromValue>(r: Row, i: u64) -> T fails { grpc.Status } {
+    if i >= r.values.len() { fail grpc.Status.out_of_range("there is no column $i; the row has ${r.values.len()}") }
+    try { T.from_value(r.values[i])? } catch { err => fail grpc.Status.new(err.code, "column $i (${r.names[i]}): ${err.message}") }
+}
+
+/// As [[Row.column]], by the column's name.
+pub fn Row.column_by_name<T: FromValue>(r: Row, name: str) -> T fails { grpc.Status } { r.column(r.column_index(name)?)? }
+
+/// Which column is called `name`. Fails if none is, or several are.
+pub fn Row.column_index(r: Row, name: str) -> u64 fails { grpc.Status } {
+    let found: Option<u64> = .None
+    for i in 0..r.names.len() {
+        if r.names[i] == name {
+            if found is .Some(_) { fail invalid("several columns are called \"$name\"") }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { fail grpc.Status.not_found("no column is called \"$name\"") }
+    i
+}
+
+@derive(std.Json)
+priv struct JobReference { projectId: str = "", jobId: str = "", location: str = "" }
+
+/// Everything about a page of results but the rows.
+@derive(std.Json)
+priv struct PageHead {
+    jobComplete: bool = true,
+    schema: Option<SchemaJson> = .None,
+    jobReference: Option<JobReference> = .None,
+    pageToken: str = "",
+    totalRows: str = "",
+    numDmlAffectedRows: Option<str> = .None,
+}
+
+/// Gives rows one at a time. Made by [[Query.read]], [[Job.read]] and [[Table.read]].
+pub struct RowIterator {
+    /// The columns.
+    pub schema: Vec<FieldSchema> = [],
+    /// How many rows there are in all. From [[Table.read]], known after the first `next`.
+    pub total_rows: u64 = 0,
+    /// For `INSERT`, `UPDATE`, `DELETE` and `MERGE`, how many rows they changed.
+    pub num_dml_affected_rows: Option<i64> = .None,
+    priv client: view Client,
+    /// Where to ask for pages, `queries/J` or `datasets/D/tables/T/data`.
+    priv path: str = "",
+    priv project: str = "",
+    priv location: str = "",
+    priv page_size: u64 = 0,
+    priv page_token: str = "",
+    /// The current page, last first.
+    priv ready: Vec<Row> = [],
+    priv done: bool = false,
+}
+
+/// Runs the query, waits for it to finish, and returns its rows, as in
+/// `while rows.next()? is .Some(row) { .. }`. Also runs statements that change data or tables.
+pub fn Query.read(q: Query) -> RowIterator needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if q.destination.len() > 0 { return q.run()?.read()? }
+    let fields: Vec<(str, str)> = query_fields(q)?
+    fields.push(("requestId", quoted(random_id()?)))
+    fields.push(("timeoutMs", "${poll_ms(q.client)}"))
+    fields.push(("formatOptions", "{\"useInt64Timestamp\":true}"))
+    if q.page_size > 0 { fields.push(("maxResults", "${q.page_size}")) }
+    let place: str = place_of(q)
+    if place.len() > 0 { fields.push(("location", quoted(place))) }
+    if q.labels.len() > 0 { fields.push(("labels", labels_json(q.labels))) }
+    let text: str = call(q.client, .Post, "queries", object(fields.view_of()), true)?
+    let rows = RowIterator { client: q.client, page_size: q.page_size, location: place }
+    let head: PageHead = from_json<PageHead>(text)?
+    // Without a job there is nothing more to ask for.
+    if head.jobReference is .Some(r) && r.jobId.len() > 0 {
+        rows.path = "queries/${r.jobId}"
+        rows.project = r.projectId.clone()
+        if r.location.len() > 0 { rows.location = r.location.clone() }
+    }
+    if head.jobComplete { take_page(mut rows, head, text)? } else { wait_for_page(mut rows)? }
+    rows
+}
+
+/// Starts the query without waiting for it.
+pub fn Query.run(q: Query) -> Job needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { start(q, false)? }
+
+/// Checks the query without running it, at no cost, and returns how many bytes it would read.
+pub fn Query.dry_run(q: Query) -> i64 needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { start(q, true)?.last.total_bytes_processed }
+
+priv fn start(q: Query, dry: bool) -> Job needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let query: Vec<(str, str)> = query_fields(q)?
+    if q.destination.len() > 0 {
+        let parts = q.destination.split(".")
+        if parts.len() != 2 { fail invalid("\"${q.destination}\" is not a table; it should look like my_dataset.my_table") }
+        query.push(("destinationTable", table_reference(q.client.project, parts[0], parts[1])?))
+        query.push(("writeDisposition", match q.write_disposition { .WriteEmpty => "\"WRITE_EMPTY\"", .WriteAppend => "\"WRITE_APPEND\"", .WriteTruncate => "\"WRITE_TRUNCATE\"" }))
+    }
+    let config: Vec<(str, str)> = [("query", object(query.view_of()))]
+    if dry { config.push(("dryRun", "true")) }
+    if q.labels.len() > 0 { config.push(("labels", labels_json(q.labels))) }
+    let id: str = random_id()?
+    let place: str = place_of(q)
+    let reference: Vec<(str, str)> = [("projectId", quoted(q.client.project)), ("jobId", quoted(id))]
+    if place.len() > 0 { reference.push(("location", quoted(place))) }
+    let body: str = object([("jobReference", object(reference.view_of())), ("configuration", object(config.view_of()))])
+    let job = Job { client: q.client, id: id.clone(), location: place, last: JobStatus {} }
+    try {
+        let text: str = call(q.client, .Post, "jobs", body, true)?
+        learn(mut job, text)?
+    } catch { err => {
+        // The ID is new, so if it exists the first attempt got through and its reply was lost.
+        if !(err.code is .AlreadyExists) { fail err }
+        let _ = job.status()?
+    } }
+    if dry && job.last.error is .Some(err) { fail err.clone() }
+    job
+}
+
+priv fn place_of(q: Query) -> str { if q.location.len() > 0 { q.location.clone() } else { q.client.location.clone() } }
+
+/// The parts of a query that both ways of running one share.
+priv fn query_fields(q: Query) -> Vec<(str, str)> fails { grpc.Status } {
+    let out: Vec<(str, str)> = [("query", quoted(q.sql)), ("useLegacySql", "false")]
+    if q.parameters.len() > 0 {
+        let params: Vec<str> = []
+        for p in q.parameters {
+            let kind: str = try { param_type(p.value, p.kind)? } catch { err => fail grpc.Status.new(err.code, "parameter ${p.name}: ${err.message}") }
+            params.push(object([("name", quoted(p.name)), ("parameterType", kind), ("parameterValue", param_value(p.value))]))
+        }
+        out.push(("parameterMode", "\"NAMED\""))
+        out.push(("queryParameters", array(params.view_of())))
+    }
+    if q.default_dataset.len() > 0 {
+        out.push(("defaultDataset", object([("projectId", quoted(q.client.project)), ("datasetId", quoted(q.default_dataset))])))
+    }
+    if q.maximum_bytes_billed is .Some(n) { out.push(("maximumBytesBilled", "\"$n\"")) }
+    if !q.use_query_cache { out.push(("useQueryCache", "false")) }
+    out
+}
+
+/// The next row, or `.None` after the last.
+pub fn RowIterator.next(mut it: RowIterator) -> Option<Row> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    loop {
+        if it.ready.try_pop() is .Some(row) { return .Some(row) }
+        if it.done { return .None }
+        wait_for_page(mut it)?
+    }
+}
+
+/// Fetches the next page, waiting for the job if it is still running.
+priv fn wait_for_page(mut it: RowIterator) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if it.path.len() == 0 { fail bad_reply("unfinished results without a job") }
+    let deadline: u64 = auth.internal.deadline_after(it.client.job_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    let of_job: bool = it.path.starts_with("queries/")
+    loop {
+        let params: Vec<(str, str)> = [("formatOptions.useInt64Timestamp", "true"), ("pageToken", it.page_token.clone())]
+        if it.page_size > 0 { params.push(("maxResults", "${it.page_size}")) }
+        if of_job { params.push(("location", it.location.clone())); params.push(("timeoutMs", "${poll_ms(it.client)}")) }
+        let text: str = call(it.client, .Get, "${it.path}${query_string(params.view_of())}", "", true, it.project)?
+        let head: PageHead = from_json<PageHead>(text)?
+        if head.jobComplete { return take_page(mut it, head, text)? }
+        if !backoff.pause(deadline) { fail grpc.Status.deadline_exceeded("the query is still running") }
+    }
+}
+
+priv fn take_page(mut it: RowIterator, head: PageHead, text: str) fails { grpc.Status } {
+    if head.schema is .Some(s) { it.schema = fields_from_json(s.fields) }
+    if head.totalRows.len() > 0 { it.total_rows = std.text.parse_u64(head.totalRows) ?? 0 }
+    if head.numDmlAffectedRows is .Some(n) { it.num_dml_affected_rows = .Some(std.text.parse_i64(n) ?? 0) }
+    let names: Vec<str> = []
+    for f in it.schema { names.push(f.name.clone()) }
+    let rows: Vec<Row> = []
+    try {
+        if std.json.Cursor.new(text).get_field("rows")? is .Some(list) {
+            let at = list
+            while at.next_elem()? is .Some(row) { rows.push(Row { names: names.clone(), values: cells(it.schema.view_of(), row)? }) }
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_reply("rows that make no sense"),
+        grpc.Status { code, message, .. } => fail grpc.Status.new(code, message),
+    }
+    rows.reverse()
+    it.ready = rows
+    it.page_token = head.pageToken.clone()
+    it.done = head.pageToken.len() == 0
+}
+
+// ---- Jobs --------------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JobState { Pending, Running, Done }
+
+@derive(std.Eq, std.Show)
+pub struct JobStatus {
+    pub state: JobState = .Pending,
+    /// Why it failed, if it did.
+    pub error: Option<grpc.Status> = .None,
+    pub created: Option<std.time.Timestamp> = .None,
+    pub started: Option<std.time.Timestamp> = .None,
+    pub ended: Option<std.time.Timestamp> = .None,
+    pub total_bytes_processed: i64 = 0,
+    /// For `INSERT`, `UPDATE`, `DELETE` and `MERGE`, how many rows they changed.
+    pub num_dml_affected_rows: Option<i64> = .None,
+}
+
+/// Something BigQuery does in the background.
+pub struct Job {
+    priv client: view Client,
+    priv id: str,
+    priv location: str,
+    priv last: JobStatus,
+}
+
+@derive(std.Json)
+priv struct JobJson {
+    jobReference: Option<JobReference> = .None,
+    status: Option<JobStatusJson> = .None,
+    statistics: Option<JobStatisticsJson> = .None,
+}
+
+@derive(std.Json)
+priv struct JobStatusJson { state: str = "", errorResult: Option<ErrorProto> = .None }
+
+@derive(std.Json)
+priv struct JobStatisticsJson {
+    creationTime: str = "",
+    startTime: str = "",
+    endTime: str = "",
+    totalBytesProcessed: str = "",
+    query: Option<QueryStatisticsJson> = .None,
+}
+
+@derive(std.Json)
+priv struct QueryStatisticsJson { numDmlAffectedRows: Option<str> = .None }
+
+/// A job started earlier, perhaps by another program. `location` is where it runs, such as `EU`.
+pub fn Client.job_from_id(c: Client, id: str, location: str = "") -> Job needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    check_name(id, "job")?
+    let job = Job { client: c, id: id.clone(), location: if location.len() > 0 { location.clone() } else { c.location.clone() }, last: JobStatus {} }
+    let _ = job.status()?
+    job
+}
+
+pub fn Job.job_id(j: Job) -> str { j.id.clone() }
+
+pub fn Job.location(j: Job) -> str { j.location.clone() }
+
+/// Asks how the job is doing.
+pub fn Job.status(mut j: Job) -> JobStatus needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let text: str = call(j.client, .Get, "jobs/${j.id}${query_string([("location", j.location.clone())])}", "", true)?
+    learn(mut j, text)?
+    j.last.clone()
+}
+
+/// Waits until the job is done. Fails if the job did.
+pub fn Job.wait(mut j: Job) -> JobStatus needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(j.client.job_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    while !(j.last.state is .Done) {
+        if !backoff.pause(deadline) { fail grpc.Status.deadline_exceeded("job ${j.id} is still running") }
+        let _ = j.status()?
+    }
+    if j.last.error is .Some(err) { fail err.clone() }
+    j.last.clone()
+}
+
+/// Waits for a query and returns its rows.
+pub fn Job.read(j: Job) -> RowIterator needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let rows = RowIterator { client: j.client, path: "queries/${j.id}", location: j.location.clone() }
+    wait_for_page(mut rows)?
+    rows
+}
+
+/// Asks BigQuery to stop the job. It may still finish.
+pub fn Job.cancel(j: Job) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let _ = call(j.client, .Post, "jobs/${j.id}/cancel${query_string([("location", j.location.clone())])}", "", true)?
+}
+
+priv fn learn(mut j: Job, text: str) fails { grpc.Status } {
+    let job: JobJson = from_json<JobJson>(text)?
+    if job.jobReference is .Some(r) && r.location.len() > 0 { j.location = r.location.clone() }
+    let out = JobStatus {}
+    if job.status is .Some(s) {
+        out.state = match s.state { "DONE" => .Done, "RUNNING" => .Running, _ => .Pending }
+        if s.errorResult is .Some(e) { out.error = .Some(grpc.Status.new(auth.internal.code_for(400, e.reason), e.message)) }
+    }
+    if job.statistics is .Some(s) {
+        out.created = time_from_ms(s.creationTime)
+        out.started = time_from_ms(s.startTime)
+        out.ended = time_from_ms(s.endTime)
+        out.total_bytes_processed = std.text.parse_i64(s.totalBytesProcessed) ?? 0
+        if s.query is .Some(q) && q.numDmlAffectedRows is .Some(n) { out.num_dml_affected_rows = .Some(std.text.parse_i64(n) ?? 0) }
+    }
+    j.last = out
+}

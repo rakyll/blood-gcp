@@ -1,0 +1,17 @@
+/// Tries the auth this machine has and says whose project it belongs to.
+/// Fetches an access token but never prints it, and calls no paid API.
+namespace examples.auth
+
+pub fn main() -> u8 {
+    provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        try {
+            let creds = auth.Credentials.find_default()?
+            let token: Option<str> = creds.bearer()?
+            std.sys.Stdio.eprintln("auth works: ${token is .Some(_)}; project: ${creds.project_id() ?? "unknown"}")
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("auth failed: $err")
+            1
+        } }
+    }
+}

@@ -1,0 +1,275 @@
+/// Reading, inside and outside transactions.
+namespace spanner
+
+/// Results are held back until the server says where to resume, so that a broken connection
+/// goes unnoticed. Past this many bytes they are given out anyway.
+priv const MAX_HELD_BYTES: u64 = 33_554_432
+
+/// How fresh the data read must be.
+@derive(std.Eq, std.Show)
+pub enum TimestampBound {
+    /// Everything committed before the read began. The default.
+    StrongRead,
+    /// Exactly this old.
+    ExactStaleness(std.time.Duration),
+    /// At most this old, whatever the nearest replica has. Only for [[Client.single]].
+    MaxStaleness(std.time.Duration),
+    /// No older than this moment. Only for [[Client.single]].
+    MinReadTimestamp(std.time.Timestamp),
+    /// As it was at this moment.
+    ReadTimestamp(std.time.Timestamp),
+}
+
+/// Reads that lock nothing. Made by [[Client.single]] or [[Client.read_only_transaction]].
+pub struct ReadOnlyTransaction {
+    priv client: view Client,
+    priv bound: TimestampBound,
+    /// Both empty for a single read, which needs no transaction.
+    priv session: str = "",
+    priv id: Vec<u8> = [],
+    priv read_at: Option<std.time.Timestamp> = .None,
+}
+
+/// For a single read or query, as in `client.single().query(..)`.
+pub fn Client.single(c: Client) -> ReadOnlyTransaction from { c } { ReadOnlyTransaction { client: c, bound: .StrongRead } }
+
+/// The same, reading older data. Only for [[Client.single]].
+pub fn ReadOnlyTransaction.with_timestamp_bound(t: ReadOnlyTransaction, bound: TimestampBound) -> ReadOnlyTransaction {
+    ReadOnlyTransaction { client: t.client, bound: bound.clone() }
+}
+
+/// Starts several reads that all see the database at the same moment. There is nothing to
+/// close, but Google keeps old data for an hour by default, so finish within that.
+pub fn Client.read_only_transaction(c: Client, bound: TimestampBound = .StrongRead) -> ReadOnlyTransaction
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(c.timeout_ms)
+    let options = read_only(bound)
+    let session: str = session_name(c, deadline)?
+    let tx = match (try begin(c, session, options, .None, "", deadline)) {
+        .Ok(tx) => tx,
+        .Err(err) => {
+            if !session_lost(err) { fail err }
+            forget_session(c)
+            session = session_name(c, deadline)?
+            begin(c, session, options, .None, "", deadline)?
+        },
+    }
+    ReadOnlyTransaction { client: c, bound: bound.clone(), session, id: tx.id.clone(), read_at: time_from_proto(tx.read_timestamp) }
+}
+
+/// The moment a [[Client.read_only_transaction]] reads at. For a single read, see the
+/// iterator's `read_timestamp`.
+pub fn ReadOnlyTransaction.timestamp(t: ReadOnlyTransaction) -> Option<std.time.Timestamp> { t.read_at }
+
+/// The rows with these keys, in order of key, as in `while rows.next()? is .Some(row) { .. }`.
+pub fn ReadOnlyTransaction.read(t: ReadOnlyTransaction, table: str, keys: KeySet, columns: [str], options: ReadOptions = ReadOptions {}) -> RowIterator {
+    read_only_rows(t, .Read(read_request(table, keys, columns, options, "")))
+}
+
+/// One row, or `.None` if it does not exist, as in `read_row("Users", [.Int64(7)], ["Name"])`.
+pub fn ReadOnlyTransaction.read_row(t: ReadOnlyTransaction, table: str, key_parts: [Value], columns: [str], options: ReadOptions = ReadOptions {}) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let rows = t.read(table, key(key_parts), columns, options)
+    only_row(mut rows)?
+}
+
+/// Runs a query. Errors in it show on the first `next`.
+pub fn ReadOnlyTransaction.query(t: ReadOnlyTransaction, statement: Statement, options: QueryOptions = QueryOptions {}) -> RowIterator
+    fails { grpc.Status } {
+    read_only_rows(t, .Sql(sql_request(statement, options, "")?))
+}
+
+priv fn read_only_rows(t: ReadOnlyTransaction, ask: Ask) -> RowIterator {
+    RowIterator { client: t.client, ask: ask.clone(), bound: t.bound.clone(), session: t.session.clone(), id: t.id.clone() }
+}
+
+priv fn read_only(bound: TimestampBound) -> googleapis.spanner.v1.TransactionOptions {
+    let how: googleapis.spanner.v1.TransactionOptions_ReadOnly_TimestampBound = match bound {
+        .StrongRead => .Strong(true),
+        .ExactStaleness(d) => .ExactStaleness(duration_to_proto(d)),
+        .MaxStaleness(d) => .MaxStaleness(duration_to_proto(d)),
+        .MinReadTimestamp(t) => .MinReadTimestamp(time_to_proto(t)),
+        .ReadTimestamp(t) => .ReadTimestamp(time_to_proto(t)),
+    }
+    let mode = googleapis.spanner.v1.TransactionOptions_ReadOnly { timestamp_bound: .Some(how), return_read_timestamp: true }
+    googleapis.spanner.v1.TransactionOptions { mode: .Some(.ReadOnly(mode)) }
+}
+
+/// The row of a read that can find only one.
+priv fn only_row(mut rows: RowIterator) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let found: Option<Row> = .None
+    while rows.next()? is .Some(row) { found = .Some(row) }
+    found
+}
+
+// ---- Results -----------------------------------------------------------------------------
+
+priv enum Ask {
+    Read(googleapis.spanner.v1.ReadRequest),
+    Sql(googleapis.spanner.v1.ExecuteSqlRequest),
+}
+
+/// Gives the rows of a read or query one at a time. To give up early, call
+/// [[RowIterator.stop]].
+pub struct RowIterator {
+    /// For a statement that changes rows and has a `THEN RETURN`, how many it changed. Known
+    /// after the last row.
+    pub row_count: Option<i64> = .None,
+    /// The moment the data is from. Known after the first `next`, outside read-write transactions.
+    pub read_timestamp: Option<std.time.Timestamp> = .None,
+    priv client: view Client,
+    priv ask: Ask,
+    priv bound: TimestampBound = .StrongRead,
+    /// The read-write transaction this belongs to.
+    priv tx: Option<u64> = .None,
+    /// Both empty for a single read.
+    priv session: str = "",
+    priv id: Vec<u8> = [],
+    priv stream: Option<auth.internal.Stream> = .None,
+    /// Where the server can carry on from.
+    priv token: Vec<u8> = [],
+    /// Whether everything since `token` is still in `held`.
+    priv resumable: bool = true,
+    /// Received, but not given out yet in case it has to be asked for again.
+    priv held: Vec<googleapis.spanner.v1.PartialResultSet> = [],
+    priv held_bytes: u64 = 0,
+    priv parts: Assembler = Assembler {},
+    /// Ready to be given out, last first.
+    priv ready: Vec<Row> = [],
+    priv done: bool = false,
+    priv failure: Option<grpc.Status> = .None,
+}
+
+/// The next row, or `.None` after the last. Temporary errors are retried without losing or
+/// repeating rows.
+pub fn RowIterator.next(mut it: RowIterator) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if it.ready.try_pop() is .Some(row) { return .Some(row) }
+    if it.failure is .Some(err) { fail err.clone() }
+    if it.done { return .None }
+    let deadline: u64 = auth.internal.deadline_after(it.client.query_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    while it.ready.len() == 0 && !it.done {
+        let token: Vec<u8> = it.token.clone()
+        try { advance(mut it, deadline)? } catch { err => {
+            it.stop_stream()
+            it.held.clear()
+            it.held_bytes = 0
+            let again: bool = err.code is .Unavailable && it.resumable
+            if session_lost(err) && it.tx is .None && it.id.len() == 0 && it.token.len() == 0 && it.resumable {
+                forget_session(it.client)
+                again = true
+            }
+            if !again || !backoff.pause(deadline) {
+                if it.tx is .Some(key) { tx_failed(it.client, key, err) }
+                it.failure = .Some(err.clone())
+                fail err
+            }
+        } }
+        if it.token != token { backoff = auth.internal.Backoff.new() }
+    }
+    it.ready.try_pop()
+}
+
+/// Takes one more message, asking for the results first if need be.
+priv fn advance(mut it: RowIterator, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if it.stream is .None { it.stream = .Some(ask(it, deadline)?) }
+    let .Some(s) = it.stream else { return }
+    let next: Option<Vec<u8>> = it.client.state.with { mut st => st.conn.recv(s, deadline)? }
+    let .Some(bytes) = next else {
+        release(mut it)?
+        assembled(it.parts)?
+        it.stop_stream()
+        it.done = true
+        return
+    }
+    let set = decoded(try googleapis.spanner.v1.PartialResultSet.decode(bytes.view_of(), wire_limits()))?
+    if it.tx is .Some(key) { tx_token(it.client, key, set.precommit_token) }
+    let marks: bool = set.resume_token.len() > 0
+    let token: Vec<u8> = set.resume_token.clone()
+    it.held.push(set.clone())
+    it.held_bytes += bytes.len()
+    if marks {
+        release(mut it)?
+        it.token = token
+        it.resumable = true
+    } else if !it.resumable || it.held_bytes > MAX_HELD_BYTES {
+        release(mut it)?
+        it.resumable = false
+    }
+}
+
+/// Turns what has been held back into rows.
+priv fn release(mut it: RowIterator) fails { grpc.Status } {
+    let sets: Vec<googleapis.spanner.v1.PartialResultSet> = std.mem.take(mut it.held)
+    it.held_bytes = 0
+    let rows: Vec<Row> = []
+    for set in sets {
+        if set.metadata is .Some(m) && m.transaction is .Some(t) { it.read_timestamp = time_from_proto(t.read_timestamp) }
+        for cells in assemble(mut it.parts, set)? { rows.push(row_from_proto(it.parts.fields.view_of(), cells.view_of())?) }
+        if set.stats is .Some(stats) && stats.row_count is .Some(_) { it.row_count = .Some(row_count(set.stats)?) }
+    }
+    rows.reverse()
+    // `ready` is empty whenever more is asked for.
+    it.ready = rows
+}
+
+priv fn ask(it: RowIterator, deadline: u64) -> auth.internal.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = it.client
+    let session: str = it.session.clone()
+    let how: Option<googleapis.spanner.v1.TransactionSelector> = .None
+    if it.tx is .Some(key) {
+        let begun = tx_begin(c, key, .None, deadline)?
+        session = begun.0.clone()
+        how = selector(.Id(begun.1.clone()))
+    } else if it.id.len() > 0 {
+        how = selector(.Id(it.id.clone()))
+    } else {
+        session = session_name(c, deadline)?
+        how = selector(.SingleUse(read_only(it.bound)))
+    }
+    let (method, request): (str, Vec<u8>) = match it.ask {
+        .Read(q) => {
+            let r = q.clone()
+            r.session = session.clone()
+            r.transaction = how
+            r.resume_token = it.token.clone()
+            ("StreamingRead", r.encode())
+        },
+        .Sql(q) => {
+            let r = q.clone()
+            r.session = session.clone()
+            r.transaction = how
+            r.resume_token = it.token.clone()
+            ("ExecuteStreamingSql", r.encode())
+        },
+    }
+    let _ = time_left(deadline)?
+    // The stream itself has no time limit, since the caller decides how fast to read.
+    let options = call_options(c, routing("session", session), it.tx is .Some(_), 0)
+    let s: auth.internal.Stream = c.state.with { mut st => st.conn.server_stream("$SERVICE$method", request.view_of(), options)? }
+    if it.tx is .Some(key) { tx_stream(c, key, s) }
+    s
+}
+
+/// Ends the results early. Not needed after the last row.
+pub fn RowIterator.stop(mut it: RowIterator) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    it.stop_stream()
+    it.ready.clear()
+    it.held.clear()
+    it.done = true
+}
+
+priv fn RowIterator.stop_stream(mut it: RowIterator) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if it.stream is .Some(s) { it.client.state.with { mut st => st.conn.finish(s) } }
+    it.stream = .None
+}

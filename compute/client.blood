@@ -1,0 +1,130 @@
+/// Compute Engine, for virtual machines, their disks and images, and the network around them.
+///
+/// Every error is a [[grpc.Status]], as in the other clients, although Compute Engine is called
+/// over plain HTTPS.
+namespace compute
+
+priv const HOST: str = "https://compute.googleapis.com"
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use. For a local test server, start it with `http://` and use
+    /// [[auth.Credentials.anonymous]]; nothing else is sent unencrypted.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// Time allowed for [[Operation.wait]]. When the time is up the operation still goes on. Zero
+    /// means no limit.
+    pub operation_timeout_ms: u64 = 600_000,
+}
+
+/// Works on one project. Close it when done.
+pub struct Client {
+    priv rest: auth.internal.Rest,
+    priv project: str,
+    priv operation_timeout_ms: u64,
+}
+
+/// A client for the project called `project`.
+pub fn Client.new(project: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    auth.internal.check_name(project, "project")?
+    let ClientConfig { credentials, endpoint, timeout_ms, operation_timeout_ms } = move config
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let rest = auth.internal.Rest.new("Compute Engine", "${endpoint ?? HOST}/compute/v1", move creds, timeout_ms)?
+    Client { rest, project: project.clone(), operation_timeout_ms }
+}
+
+/// Gives up the client. Operations it started go on.
+pub fn Client.close(move c: Client) {
+    let Client { rest, .. } = move c
+    auth.internal.Rest.close(move rest)
+}
+
+// ---- Collections -------------------------------------------------------------------------
+
+/// Where things of one kind are, such as `projects/P/zones/Z/instances`.
+priv struct Place { client: view Client, project: str, scope: str, kind: str }
+
+/// `scope` is empty for `global`, or such as `zones/Z`.
+priv fn place(c: Client, scope: str, kind: str, project: str = "") -> Place from { c } {
+    Place { client: c, project: if project.len() > 0 { project.clone() } else { c.project.clone() }, scope: if scope.len() > 0 { scope.clone() } else { "global" }, kind: kind.clone() }
+}
+
+priv fn path_of(p: Place, name: str = "") -> str fails { grpc.Status } {
+    auth.internal.check_name(p.project, "project")?
+    if p.scope != "global" {
+        let parts = p.scope.split("/")
+        auth.internal.check_name(p.scope[parts[0].len() + 1..p.scope.len()].clone(), if parts[0] == "zones" { "zone" } else { "region" })?
+    }
+    let out: str = "projects/${p.project}/${p.scope}/${p.kind}"
+    if name.len() > 0 { out.push("/"); out.push(name) }
+    out
+}
+
+/// The path of one thing.
+priv fn item_path(p: Place, name: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(name, "resource")?
+    path_of(p, name)?
+}
+
+priv fn fetch<T: std.Json>(p: Place, name: str) -> T needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    from_json<T>(p.client.rest.call(.Get, item_path(p, name)?, "", true)?)?
+}
+
+@derive(std.Json)
+priv struct PageHead { nextPageToken: str = "" }
+
+/// Every page of a list, as JSON.
+priv fn pages(c: Client, path: str, filter: str) -> Vec<str> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<str> = []
+    let token: str = ""
+    loop {
+        let query: str = auth.internal.query_string([("filter", filter.clone()), ("maxResults", "500"), ("pageToken", token.clone())])
+        let text: str = c.rest.call(.Get, "$path$query", "", true)?
+        token = from_json<PageHead>(text)?.nextPageToken.clone()
+        out.push(text)
+        if token.len() == 0 { return out }
+    }
+}
+
+/// Starts a change. It carries an ID, by which Compute Engine recognises one it gets twice, so all
+/// of them can be repeated.
+priv fn change(c: Client, method: http.Method, path: str, body: str, params: [(str, str)] = []) -> Operation from { c } needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let id: str = try { "${std.Uuid.v4()?}" } catch { _ => fail grpc.Status.internal("this machine gives no random numbers") }
+    let all: Vec<(str, str)> = [("requestId", id)]
+    for p in params { all.push((p.0.clone(), p.1.clone())) }
+    operation_from(c, c.rest.call(method, "$path${auth.internal.query_string(all.view_of())}", body, true)?)?
+}
+
+// ---- JSON --------------------------------------------------------------------------------
+
+priv fn from_json<T: std.Json>(text: str) -> T fails { grpc.Status } {
+    try { std.json.decode<T>(text)? } catch { err => fail bad_reply(err.format()) }
+}
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("Compute Engine sent an invalid reply: $what") }
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+/// An address from `projects/` on, which is a name Google takes too.
+priv fn short(url: str) -> str {
+    let at: u64 = url.find("/projects/") ?? { return url.clone() }
+    if url.starts_with("https://") { url[at + 1..url.len()].clone() } else { url.clone() }
+}
+
+/// Lets a bare name stand for something in its usual place.
+priv fn full(name: str, usual: str) -> str { if name.len() == 0 || name.contains("/") { name.clone() } else { "$usual/$name" } }
+
+test "names" {
+    assert short("https://www.googleapis.com/compute/v1/projects/p/global/networks/n") == "projects/p/global/networks/n"
+    assert short("projects/p/x") == "projects/p/x" && short("https://example.com/x") == "https://example.com/x" && short("") == ""
+    assert auth.internal.last_part("https://www.googleapis.com/compute/v1/projects/p/zones/z") == "z" && auth.internal.last_part("") == ""
+    assert full("n", "global/networks") == "global/networks/n" && full("a/b", "x") == "a/b" && full("", "x") == ""
+}

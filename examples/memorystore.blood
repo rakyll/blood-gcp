@@ -1,0 +1,43 @@
+/// Creates the smallest Valkey instance, backs it up, and deletes both. Takes about twenty minutes.
+///
+/// Run it as `memorystore PROJECT REGION`, such as `memorystore my-project europe-west1`. The
+/// project's network `default` needs a service connection policy for Memorystore. There is no
+/// emulator. It uses, and Google charges for, the project you name.
+namespace examples.memorystore
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else { return usage() }
+        let .Some(location) = std.sys.Env.arg(1) else { return usage() }
+        try {
+            let client = memorystore.Client.new(project)?
+            defer memorystore.Client.close(move client)
+            let valkeys = client.instances(location)
+
+            let made = valkeys.create(memorystore.Instance { name: "blood-example", node_type: .SharedCoreNano, mode: .ClusterDisabled, labels: [("made-by", "blood")] })?
+            defer {
+                std.sys.Stdio.eprintln("deleting the instance")
+                try { valkeys.delete("blood-example")?.wait()? } catch { err => std.sys.Stdio.eprintln("could not delete the instance blood-example; please delete it yourself: ${err.message}") }
+            }
+            std.sys.Stdio.eprintln("creating an instance")
+            made.wait()?
+            let valkey = valkeys.get("blood-example")?
+            for e in valkey.endpoints { std.sys.Stdio.eprintln("${valkey.name} listens at ${e.address}:${e.port}") }
+
+            valkeys.backup("blood-example", "blood-example")?.wait()?
+            for b in client.list_backups(valkeys.get("blood-example")?.backup_collection)? {
+                std.sys.Stdio.eprintln("deleting backup ${b.name}, ${b.size_bytes} bytes")
+                client.delete_backup(b.name)?.wait()?
+            }
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: memorystore PROJECT REGION")
+    2
+}

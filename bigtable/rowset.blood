@@ -1,0 +1,117 @@
+/// Which rows to read.
+namespace bigtable
+
+/// A set of row keys and ranges of keys. Keys are compared byte by byte.
+@derive(std.Eq, std.Show)
+pub struct RowSet {
+    priv keys: Vec<Vec<u8>> = [],
+    priv ranges: Vec<KeyRange> = [],
+}
+
+@derive(std.Eq, std.Show)
+priv enum Bound { Unbounded, Open(Vec<u8>), Closed(Vec<u8>) }
+
+@derive(std.Eq, std.Show)
+priv struct KeyRange { start: Bound, end: Bound }
+
+pub fn single_row(key: [u8]) -> RowSet { RowSet { keys: [key.to_vec()] } }
+
+pub fn row_list(move keys: Vec<Vec<u8>>) -> RowSet { RowSet { keys } }
+
+/// Every row in any of `sets`.
+pub fn row_range_list(sets: Vec<RowSet>) -> RowSet {
+    let out = RowSet {}
+    for s in sets {
+        for k in s.keys { out.keys.push(k.clone()) }
+        for r in s.ranges { out.ranges.push(r.clone()) }
+    }
+    out
+}
+
+/// From `start` up to but not including `end`, `[start, end)`. An empty key means no limit.
+pub fn new_range(start: [u8], end: [u8]) -> RowSet { range(closed(start), open(end)) }
+
+/// Both ends included, `[start, end]`.
+pub fn new_closed_range(start: [u8], end: [u8]) -> RowSet { range(closed(start), closed(end)) }
+
+/// Neither end included, `(start, end)`.
+pub fn new_open_range(start: [u8], end: [u8]) -> RowSet { range(open(start), open(end)) }
+
+/// Only the end included, `(start, end]`.
+pub fn new_open_closed_range(start: [u8], end: [u8]) -> RowSet { range(open(start), closed(end)) }
+
+/// Every key from `start` on. `infinite_range("")` is the whole table.
+pub fn infinite_range(start: [u8]) -> RowSet { range(closed(start), .Unbounded) }
+
+/// Every key up to and including `end`.
+pub fn infinite_reverse_range(end: [u8]) -> RowSet { range(.Unbounded, closed(end)) }
+
+/// Every key that starts with `prefix`.
+pub fn prefix_range(prefix: [u8]) -> RowSet { range(closed(prefix), open(prefix_successor(prefix).view_of())) }
+
+priv fn range(move start: Bound, move end: Bound) -> RowSet { RowSet { ranges: [KeyRange { start, end }] } }
+priv fn open(key: [u8]) -> Bound { if key.len() == 0 { .Unbounded } else { .Open(key.to_vec()) } }
+priv fn closed(key: [u8]) -> Bound { if key.len() == 0 { .Unbounded } else { .Closed(key.to_vec()) } }
+
+/// The first key after all those starting with `prefix`, or empty when there is none.
+priv fn prefix_successor(prefix: [u8]) -> Vec<u8> {
+    let n: u64 = prefix.len()
+    while n > 0 && prefix[n - 1] == 0xffu8 { n -= 1 }
+    if n == 0 { return [] }
+    let out: Vec<u8> = prefix[0..n].to_vec()
+    out[n - 1] += 1u8
+    out
+}
+
+/// Whether the range can hold any key at all; the server refuses ranges that cannot.
+priv fn KeyRange.possible(r: KeyRange) -> bool {
+    match (r.start, r.end) {
+        (.Unbounded, _) | (_, .Unbounded) => true,
+        (.Closed(a), .Closed(b)) => std.bytes.cmp(a.view_of(), b.view_of()) != .Greater,
+        (.Closed(a) | .Open(a), .Closed(b) | .Open(b)) => std.bytes.cmp(a.view_of(), b.view_of()) is .Less,
+    }
+}
+
+priv fn rowset_is_empty(s: RowSet) -> bool {
+    if s.keys.len() > 0 { return false }
+    for r in s.ranges { if r.possible() { return false } }
+    true
+}
+
+/// What is left to read once every row up to and including `last` has arrived.
+priv fn rowset_after(s: RowSet, last: [u8], reversed: bool) -> RowSet {
+    let out = RowSet {}
+    let ahead: std.Ordering = if reversed { .Less } else { .Greater }
+    for k in s.keys { if std.bytes.cmp(k.view_of(), last) == ahead { out.keys.push(k.clone()) } }
+    for r in s.ranges {
+        let left: KeyRange = r.clone()
+        let near: Bound = if reversed { r.end.clone() } else { r.start.clone() }
+        let passed: bool = match near {
+            .Unbounded => true,
+            .Open(k) | .Closed(k) => std.bytes.cmp(k.view_of(), last) != ahead,
+        }
+        if passed { if reversed { left.end = .Open(last.to_vec()) } else { left.start = .Open(last.to_vec()) } }
+        if left.possible() { out.ranges.push(move left) }
+    }
+    out
+}
+
+priv fn rowset_to_proto(s: RowSet) -> googleapis.bigtable.v2.RowSet {
+    let out = googleapis.bigtable.v2.RowSet { row_keys: s.keys.clone() }
+    for r in s.ranges {
+        if !r.possible() { continue }
+        let pb = googleapis.bigtable.v2.RowRange {}
+        match r.start {
+            .Open(k) => pb.start_key = .Some(.StartKeyOpen(k.clone())),
+            .Closed(k) => pb.start_key = .Some(.StartKeyClosed(k.clone())),
+            .Unbounded => (),
+        }
+        match r.end {
+            .Open(k) => pb.end_key = .Some(.EndKeyOpen(k.clone())),
+            .Closed(k) => pb.end_key = .Some(.EndKeyClosed(k.clone())),
+            .Unbounded => (),
+        }
+        out.row_ranges.push(move pb)
+    }
+    out
+}

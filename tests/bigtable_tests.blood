@@ -1,0 +1,233 @@
+/// The Bigtable client against Google's emulator. Run with `./test.sh`, which starts it;
+/// without it these tests are skipped.
+namespace gcp_tests
+
+priv fn data(address: str) -> bigtable.Client
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BIGTABLE_EMULATOR_HOST", address.clone())])?) } { bigtable.Client.new("p", "i")? }
+}
+
+priv fn admin(address: str) -> bigtable.AdminClient
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BIGTABLE_EMULATOR_HOST", address.clone())])?) } { bigtable.AdminClient.new("p", "i")? }
+}
+
+priv fn at(ms: i64) -> bigtable.Timestamp { bigtable.Timestamp { micros: ms * 1_000 } }
+
+/// `r000`, `r001` and so on, `n` of them, each with its own key as the value of `cf:v`.
+priv fn fill(n: u64) -> (Vec<Vec<u8>>, Vec<bigtable.Mutation>) {
+    let keys: Vec<Vec<u8>> = []
+    let muts: Vec<bigtable.Mutation> = []
+    for i in 0..n {
+        let key: str = "r${i / 100 % 10}${i / 10 % 10}${i % 10}"
+        let m = bigtable.Mutation.new()
+        m.set("cf", "v", at(1), key)
+        keys.push(std.bytes.of_str(key))
+        muts.push(move m)
+    }
+    (keys, muts)
+}
+
+test "tables can be created, inspected, changed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGTABLE") else { return }
+        let ac = admin(address)?
+        defer bigtable.AdminClient.close(move ac)
+        let keep: bigtable.GCPolicy = .Union([.MaxVersions(3), .Intersection([.MaxVersions(1), .MaxAge(std.time.seconds(90))])])
+        ac.create_table_from_conf(bigtable.TableConf { table_id: "admin1", families: [("a", keep.clone()), ("b", .NoGC)] })?
+        ac.create_table("admin2")?
+        assert ac.tables()?.contains("admin1") && ac.tables()?.contains("admin2")
+        ac.create_column_family("admin1", "c")?
+        ac.set_gc_policy("admin1", "c", .MaxVersions(1))?
+        ac.delete_column_family("admin1", "b")?
+        assert ac.table_info("admin1")?.families == [
+            bigtable.FamilyInfo { name: "a", gc_policy: keep },
+            bigtable.FamilyInfo { name: "c", gc_policy: .MaxVersions(1) },
+        ]
+        ac.delete_table("admin1")?
+        assert !ac.tables()?.contains("admin1")
+        match (try ac.table_info("admin1")) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+    }
+}
+
+test "rows can be written, read, changed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGTABLE") else { return }
+        let ac = admin(address)?
+        defer bigtable.AdminClient.close(move ac)
+        ac.create_table_from_conf(bigtable.TableConf { table_id: "rows", families: [("cf", .NoGC), ("n", .NoGC)] })?
+        let client = data(address)?
+        defer bigtable.Client.close(move client)
+        let tbl = client.open("rows")
+
+        assert tbl.read_row("k")? is .None
+        let m = bigtable.Mutation.new()
+        m.set("cf", "greeting", at(1), "old")
+        m.set("cf", "greeting", at(2), "hello")
+        m.set("cf", "empty", at(1), "")
+        m.set("n", b"\x00\xff", at(1), b"\xfe\x00")
+        tbl.apply("k", m)?
+        let .Some(row) = tbl.read_row("k")? else { fail grpc.Status.not_found("k") }
+        assert row.key_text() == "k" && row.items.len() == 4
+        assert row.value("cf", "greeting") is .Some(v) && std.bytes.eq(v, "hello")
+        assert row.value("cf", "empty") is .Some(v) && v.len() == 0
+        assert row.value("n", b"\x00\xff") is .Some(v) && std.bytes.eq(v, b"\xfe\x00")
+        assert row.value("cf", "nothing") is .None
+        assert row.family("n").len() == 1
+
+        let newest = tbl.read_row("k", bigtable.ReadOptions { filter: .Some(bigtable.chain_filters([bigtable.family_filter("cf"), bigtable.latest_n_filter(1)])) })?
+        assert newest is .Some(r) && r.items.len() == 2
+
+        let d = bigtable.Mutation.new()
+        d.delete_cells_in_column("cf", "greeting")
+        d.delete_cells_in_family("n")
+        tbl.apply("k", d)?
+        assert tbl.read_row("k")? is .Some(r) && r.items.len() == 1
+        let gone = bigtable.Mutation.new()
+        gone.delete_row()
+        tbl.apply("k", gone)?
+        assert tbl.read_row("k")? is .None
+
+        match (try client.open("missing").read_row("k")) { .Err(err) => assert err.code is .NotFound, _ => assert false }
+    }
+}
+
+test "conditional and read-modify-write changes" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGTABLE") else { return }
+        let ac = admin(address)?
+        defer bigtable.AdminClient.close(move ac)
+        ac.create_table_from_conf(bigtable.TableConf { table_id: "cond", families: [("cf", .NoGC)] })?
+        let client = data(address)?
+        defer bigtable.Client.close(move client)
+        let tbl = client.open("cond")
+
+        for want in [false, true] {
+            let yes = bigtable.Mutation.new()
+            yes.set("cf", "seen", at(1), "again")
+            let no = bigtable.Mutation.new()
+            no.set("cf", "seen", at(1), "first")
+            let m = bigtable.Mutation.new_cond(bigtable.column_filter("seen"), .Some(yes), .Some(no))?
+            assert tbl.apply_cond("k", m)? == want
+            let row = tbl.read_row("k")?
+            assert row is .Some(r) && r.value("cf", "seen") is .Some(v) && std.bytes.eq(v, if want { "again" } else { "first" })
+        }
+
+        let rmw = bigtable.ReadModifyWrite.new()
+        rmw.increment("cf", "count", 5)
+        rmw.append_value("cf", "log", "ab")
+        let _ = tbl.apply_read_modify_write("k", rmw)?
+        let row = tbl.apply_read_modify_write("k", rmw)?
+        assert row.value("cf", "count") is .Some(v) && std.bytes.load_u64_be(v, 0) == 10
+        assert row.value("cf", "log") is .Some(v) && std.bytes.eq(v, "abab")
+    }
+}
+
+priv fn check_reads(tbl: bigtable.Table)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let (keys, muts) = fill(40)
+    assert tbl.apply_bulk(keys.view_of(), muts.view_of())?.len() == 0
+    // Each case is what to read, in which direction, how many at most, and the rows expected.
+    assert read_keys(tbl, bigtable.infinite_range(""), false, 0)? == numbers(0, 40)
+    assert read_keys(tbl, bigtable.prefix_range("r01"), false, 0)? == numbers(10, 20)
+    assert read_keys(tbl, bigtable.new_range("r005", "r017"), false, 10)? == numbers(5, 15)
+    assert read_keys(tbl, bigtable.new_open_closed_range("r005", "r017"), false, 0)? == numbers(6, 18)
+    assert read_keys(tbl, bigtable.row_list(keys.clone()), false, 0)? == numbers(0, 40)
+    assert read_keys(tbl, bigtable.row_list([]), false, 0)? == []
+    assert read_keys(tbl, bigtable.new_range("r030", "r010"), false, 0)? == []
+    let back: Vec<str> = numbers(3, 20)
+    back.reverse()
+    assert read_keys(tbl, bigtable.new_closed_range("r003", "r019"), true, 0)? == back
+}
+
+priv fn read_keys(tbl: bigtable.Table, rows: bigtable.RowSet, reverse: bool, limit: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let got: Vec<str> = []
+    tbl.read_rows(rows, bigtable.ReadOptions { reverse_scan: reverse, limit_rows: limit }) { row =>
+        assert row.value("cf", "v") is .Some(v) && std.bytes.eq(v, row.key.view_of())
+        got.push(row.key_text())
+        true
+    }?
+    got
+}
+
+priv fn numbers(from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to { out.push("r0${i / 10}${i % 10}") }
+    out
+}
+
+test "ranges, lists, limits and reverse reads return the right rows" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGTABLE") else { return }
+        let ac = admin(address)?
+        defer bigtable.AdminClient.close(move ac)
+        ac.create_table_from_conf(bigtable.TableConf { table_id: "reads", families: [("cf", .NoGC)] })?
+        let client = data(address)?
+        defer bigtable.Client.close(move client)
+        let tbl = client.open("reads")
+        check_reads(tbl)?
+
+        // Stopping early, and using the client from inside the callback.
+        let seen: u64 = 0
+        tbl.read_rows(bigtable.infinite_range(""), bigtable.ReadOptions {}) { row =>
+            let m = bigtable.Mutation.new()
+            m.delete_row()
+            let deleted = try tbl.apply(row.key.view_of(), m)
+            assert deleted is .Ok(_)
+            seen += 1
+            seen < 5
+        }?
+        assert read_keys(tbl, bigtable.infinite_range(""), false, 0)? == numbers(5, 40)
+        ac.drop_row_range("reads", "r01")?
+        let rest: Vec<str> = numbers(5, 10)
+        for k in numbers(20, 25) { rest.push(k.clone()) }
+        assert read_keys(tbl, bigtable.new_range("r005", "r025"), false, 0)? == rest
+        let _ = tbl.sample_row_keys()?
+        ac.drop_all_rows("reads")?
+        assert read_keys(tbl, bigtable.infinite_range(""), false, 0)? == []
+    }
+}
+
+test "reads cut off in the middle and writes that fail are recovered" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_BIGTABLE_FLAKY") else { return }
+        let ac = admin(address)?
+        defer bigtable.AdminClient.close(move ac)
+        ac.create_table_from_conf(bigtable.TableConf { table_id: "flaky", families: [("cf", .NoGC)] })?
+        let client = data(address)?
+        defer bigtable.Client.close(move client)
+        let tbl = client.open("flaky")
+        check_reads(tbl)?
+
+        // The server fails every other single write.
+        let safe = bigtable.Mutation.new()
+        safe.set("cf", "v", at(1), "x")
+        tbl.apply("w1", safe)?
+        let unsafe_to_repeat = bigtable.Mutation.new()
+        unsafe_to_repeat.set("cf", "v", bigtable.SERVER_TIME, "x")
+        match (try tbl.apply("w2", unsafe_to_repeat)) { .Err(err) => assert err.code is .Unavailable, _ => assert false }
+
+        // The server fails the odd rows of a bulk write; only repeatable changes recover.
+        let results = tbl.apply_bulk([b"b0", b"b1", b"b2", b"b3"], [safe.clone(), safe.clone(), safe.clone(), unsafe_to_repeat.clone()])?
+        assert results.len() == 4 && results[0] is .None && results[1] is .None && results[2] is .None
+        assert results[3] is .Some(err) && err.code is .Unavailable
+    }
+}
+
+test "mistakes are caught before anything is sent" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let client = data("127.0.0.1:1")?
+        defer bigtable.Client.close(move client)
+        let tbl = client.open("t")
+        match (try tbl.apply_bulk([b"a"], [])) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+        match (try tbl.apply_cond("a", bigtable.Mutation.new())) { .Err(err) => assert err.code is .InvalidArgument, _ => assert false }
+        let inner = bigtable.Mutation.new_cond(bigtable.pass_all_filter(), .None, .None)?
+        match (try bigtable.Mutation.new_cond(bigtable.pass_all_filter(), .Some(inner), .None)) {
+            .Err(err) => assert err.code is .InvalidArgument,
+            _ => assert false,
+        }
+    }
+}

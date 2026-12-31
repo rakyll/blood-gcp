@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: ["auth", "internal/googleapis", "bigtable", "storage", "spanner", "secretmanager", "pubsub", "bigquery", "logging", "compute", "memorystore", "sql", "examples", "tests"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

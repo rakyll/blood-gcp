@@ -1,0 +1,255 @@
+/// Disks, snapshots and images.
+namespace compute
+
+// ---- Disks -------------------------------------------------------------------------------
+
+/// A disk, apart from any machine.
+@derive(std.Eq, std.Show)
+pub struct Disk {
+    pub name: str,
+    /// If zero when creating, as large as what it is made from.
+    pub size_gb: i64 = 0,
+    /// Such as `pd-balanced`, `pd-ssd` or `hyperdisk-balanced`. Google picks one if empty.
+    pub type: str = "",
+    pub description: str = "",
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+    /// Make it from this image, such as `projects/debian-cloud/global/images/family/debian-12`.
+    pub source_image: str = "",
+    /// Make it from this snapshot, given by name.
+    pub source_snapshot: str = "",
+    /// Not settable.
+    pub id: u64 = 0,
+    /// Not settable. Such as `READY`.
+    pub status: str = "",
+    /// Not settable. The full names of the machines it is attached to.
+    pub users: Vec<str> = [],
+    /// Not settable.
+    pub zone: str = "",
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+}
+
+/// The disks of one zone.
+pub struct Disks { priv at: Place }
+
+/// The disks in `zone`, such as `europe-west1-b`.
+pub fn Client.disks(c: Client, zone: str) -> Disks from { c } { Disks { at: place(c, "zones/$zone", "disks") } }
+
+pub fn Disks.insert(v: Disks, disk: Disk) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(disk.name, "disk")?
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", disk.name)
+    auth.internal.put_large(mut f, "sizeGb", disk.size_gb)
+    auth.internal.put_text(mut f, "type", full(disk.type, "${v.at.scope}/diskTypes"))
+    auth.internal.put_text(mut f, "description", disk.description)
+    auth.internal.put_labels(mut f, "labels", disk.labels)
+    auth.internal.put_text(mut f, "sourceImage", full(disk.source_image, "global/images"))
+    auth.internal.put_text(mut f, "sourceSnapshot", full(disk.source_snapshot, "global/snapshots"))
+    change(v.at.client, .Post, path_of(v.at)?, auth.internal.done(f))?
+}
+
+pub fn Disks.get(v: Disks, name: str) -> Disk needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { disk_from(fetch<DiskJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Disks.list(v: Disks, filter: str = "") -> Vec<Disk> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Disk> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<DiskList>(text)?.items { out.push(disk_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct DiskList { items: Vec<DiskJson> = [] }
+
+/// Deletes a disk and what is on it. It must not be attached to a machine.
+pub fn Disks.delete(v: Disks, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.at.client, .Delete, item_path(v.at, name)?, "")? }
+
+/// Makes a disk larger. It cannot be made smaller, and the file system on it does not grow by
+/// itself on every system.
+pub fn Disks.resize(v: Disks, name: str, size_gb: i64) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    change(v.at.client, .Post, "${item_path(v.at, name)?}/resize", auth.internal.object([("sizeGb", "\"$size_gb\"")]))?
+}
+
+/// Saves what is on a disk now as a snapshot.
+pub fn Disks.create_snapshot(v: Disks, name: str, snapshot: Snapshot) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(snapshot.name, "snapshot")?
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", snapshot.name)
+    auth.internal.put_text(mut f, "description", snapshot.description)
+    auth.internal.put_labels(mut f, "labels", snapshot.labels)
+    auth.internal.put_texts(mut f, "storageLocations", snapshot.storage_locations)
+    change(v.at.client, .Post, "${item_path(v.at, name)?}/createSnapshot", auth.internal.done(f))?
+}
+
+@derive(std.Json)
+priv struct DiskJson {
+    name: str = "", sizeGb: str = "", type: str = "", description: str = "", labels: std.Map<str, str> = std.Map.new(), sourceImage: str = "", sourceSnapshot: str = "",
+    id: str = "", status: str = "", users: Vec<str> = [], zone: str = "", creationTimestamp: str = "",
+}
+
+priv fn disk_from(j: DiskJson) -> Disk {
+    let users: Vec<str> = []
+    for u in j.users { users.push(short(u)) }
+    Disk {
+        name: j.name.clone(), size_gb: auth.internal.number(j.sizeGb), type: auth.internal.last_part(j.type), description: j.description.clone(), labels: auth.internal.sorted(j.labels), source_image: short(j.sourceImage), source_snapshot: short(j.sourceSnapshot),
+        id: std.text.parse_u64(j.id) ?? 0, status: j.status.clone(), users, zone: auth.internal.last_part(j.zone), created: auth.internal.time_from(j.creationTimestamp),
+    }
+}
+
+// ---- Snapshots ---------------------------------------------------------------------------
+
+/// What was on a disk at one moment. Stores only what changed since the disk's last snapshot.
+@derive(std.Eq, std.Show)
+pub struct Snapshot {
+    pub name: str,
+    pub description: str = "",
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+    /// Where to keep it, such as `eu` or `europe-west1`. Google picks a place nearby if empty.
+    pub storage_locations: Vec<str> = [],
+    /// Not settable.
+    pub id: u64 = 0,
+    /// Not settable. Such as `READY`.
+    pub status: str = "",
+    /// Not settable. The disk's full name.
+    pub source_disk: str = "",
+    /// Not settable. The disk's size.
+    pub disk_size_gb: i64 = 0,
+    /// Not settable. What this snapshot takes up.
+    pub storage_bytes: i64 = 0,
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+}
+
+/// The project's snapshots. Made by [[Disks.create_snapshot]].
+pub struct Snapshots { priv at: Place }
+
+pub fn Client.snapshots(c: Client) -> Snapshots from { c } { Snapshots { at: place(c, "", "snapshots") } }
+
+pub fn Snapshots.get(v: Snapshots, name: str) -> Snapshot needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { snapshot_from(fetch<SnapshotJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Snapshots.list(v: Snapshots, filter: str = "") -> Vec<Snapshot> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Snapshot> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<SnapshotList>(text)?.items { out.push(snapshot_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SnapshotList { items: Vec<SnapshotJson> = [] }
+
+/// Deletes a snapshot. Later ones of the same disk stay whole.
+pub fn Snapshots.delete(v: Snapshots, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.at.client, .Delete, item_path(v.at, name)?, "")? }
+
+@derive(std.Json)
+priv struct SnapshotJson {
+    name: str = "", description: str = "", labels: std.Map<str, str> = std.Map.new(), storageLocations: Vec<str> = [], id: str = "", status: str = "", sourceDisk: str = "", diskSizeGb: str = "",
+    storageBytes: str = "", creationTimestamp: str = "",
+}
+
+priv fn snapshot_from(j: SnapshotJson) -> Snapshot {
+    Snapshot {
+        name: j.name.clone(), description: j.description.clone(), labels: auth.internal.sorted(j.labels), storage_locations: j.storageLocations.clone(), id: std.text.parse_u64(j.id) ?? 0, status: j.status.clone(),
+        source_disk: short(j.sourceDisk), disk_size_gb: auth.internal.number(j.diskSizeGb), storage_bytes: auth.internal.number(j.storageBytes), created: auth.internal.time_from(j.creationTimestamp),
+    }
+}
+
+// ---- Images ------------------------------------------------------------------------------
+
+/// Something to make boot disks from.
+@derive(std.Eq, std.Show)
+pub struct Image {
+    pub name: str,
+    /// Images with the same family are versions of one thing; see [[Images.get_from_family]].
+    pub family: str = "",
+    pub description: str = "",
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+    /// Make it from this disk, such as `zones/europe-west1-b/disks/my-disk`. No running machine should be
+    /// using it.
+    pub source_disk: str = "",
+    /// Make it from this snapshot, given by name.
+    pub source_snapshot: str = "",
+    /// Not settable.
+    pub id: u64 = 0,
+    /// Not settable. Such as `READY`.
+    pub status: str = "",
+    /// Not settable. How large a disk made from it is at least.
+    pub disk_size_gb: i64 = 0,
+    /// Not settable. `X86_64` or `ARM64`, if known.
+    pub architecture: str = "",
+    /// Not settable. It has been replaced by a newer one.
+    pub deprecated: bool = false,
+    /// Not settable. Its full name, for [[boot_disk]].
+    pub self_link: str = "",
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+}
+
+/// The images of one project.
+pub struct Images { priv at: Place }
+
+/// The project's own images, or those of another, such as `debian-cloud`, `ubuntu-os-cloud` or
+/// `cos-cloud`.
+pub fn Client.images(c: Client, project: str = "") -> Images from { c } { Images { at: place(c, "", "images", project) } }
+
+/// The newest image of a family, such as `debian-12`, that is not deprecated.
+pub fn Images.get_from_family(v: Images, family: str) -> Image needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(family, "family")?
+    image_from(from_json<ImageJson>(v.at.client.rest.call(.Get, path_of(v.at, "family/$family")?, "", true)?)?)
+}
+
+/// Makes an image from a disk or a snapshot.
+pub fn Images.insert(v: Images, image: Image) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(image.name, "image")?
+    if v.at.project != v.at.client.project { fail invalid("images can only be made in the client's own project") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", image.name)
+    auth.internal.put_text(mut f, "family", image.family)
+    auth.internal.put_text(mut f, "description", image.description)
+    auth.internal.put_labels(mut f, "labels", image.labels)
+    auth.internal.put_text(mut f, "sourceDisk", image.source_disk)
+    auth.internal.put_text(mut f, "sourceSnapshot", full(image.source_snapshot, "global/snapshots"))
+    change(v.at.client, .Post, path_of(v.at)?, auth.internal.done(f))?
+}
+
+pub fn Images.get(v: Images, name: str) -> Image needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { image_from(fetch<ImageJson>(v.at, name)?) }
+
+/// Those that match `filter`, or all.
+pub fn Images.list(v: Images, filter: str = "") -> Vec<Image> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Image> = []
+    for text in pages(v.at.client, path_of(v.at)?, filter)? {
+        for j in from_json<ImageList>(text)?.items { out.push(image_from(j)) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ImageList { items: Vec<ImageJson> = [] }
+
+/// Deletes an image of the client's own project. Disks made from it stay.
+pub fn Images.delete(v: Images, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if v.at.project != v.at.client.project { fail invalid("images can only be deleted in the client's own project") }
+    change(v.at.client, .Delete, item_path(v.at, name)?, "")?
+}
+
+@derive(std.Json)
+priv struct ImageJson {
+    name: str = "", family: str = "", description: str = "", labels: std.Map<str, str> = std.Map.new(), sourceDisk: str = "", sourceSnapshot: str = "", id: str = "", status: str = "", diskSizeGb: str = "",
+    architecture: str = "", deprecated: Option<DeprecatedJson> = .None, selfLink: str = "", creationTimestamp: str = "",
+}
+
+@derive(std.Json)
+priv struct DeprecatedJson { state: str = "" }
+
+priv fn image_from(j: ImageJson) -> Image {
+    Image {
+        name: j.name.clone(), family: j.family.clone(), description: j.description.clone(), labels: auth.internal.sorted(j.labels), source_disk: short(j.sourceDisk), source_snapshot: short(j.sourceSnapshot),
+        id: std.text.parse_u64(j.id) ?? 0, status: j.status.clone(), disk_size_gb: auth.internal.number(j.diskSizeGb), architecture: j.architecture.clone(),
+        deprecated: if j.deprecated is .Some(d) { d.state.len() > 0 && d.state != "ACTIVE" } else { false }, self_link: short(j.selfLink), created: auth.internal.time_from(j.creationTimestamp),
+    }
+}

@@ -1,0 +1,34 @@
+/// Shows a project's Cloud SQL instances, with their addresses, databases, users and latest backup.
+///
+/// Run it as `sql PROJECT`. There is no emulator. It only reads, so Google charges nothing for it.
+namespace examples.sql
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else {
+            std.sys.Stdio.eprintln("usage: sql PROJECT")
+            return 2
+        }
+        try {
+            let client = sql.Client.new(project)?
+            defer sql.Client.close(move client)
+            let found = client.instances().list()?
+            for w in found.warnings { std.sys.Stdio.eprintln("warning, $w") }
+            if found.instances.len() == 0 { std.sys.Stdio.eprintln("there are no instances") }
+            for x in found.instances {
+                std.sys.Stdio.eprintln("${x.name} is ${x.state}, a ${x.tier} with ${x.database_version} in ${x.location}")
+                for ip in x.ip_addresses { std.sys.Stdio.eprintln("  ${ip.type} ${ip.address}") }
+                // Google cannot ask an instance that does not run.
+                if x.state != .Runnable || x.stopped { continue }
+                for d in client.databases(x.name).list()? { std.sys.Stdio.eprintln("  database ${d.name}") }
+                for u in client.users(x.name).list()? { std.sys.Stdio.eprintln("  user ${u.name}") }
+                let backups = client.backup_runs(x.name).list()?
+                if backups.len() > 0 { std.sys.Stdio.eprintln("  latest backup ${backups[0].id}, ${backups[0].status}") }
+            }
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}

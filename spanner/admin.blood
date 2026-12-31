@@ -1,0 +1,118 @@
+/// Creating databases and changing their tables.
+namespace spanner
+
+priv const ADMIN_SERVICE: str = "/google.spanner.admin.database.v1.DatabaseAdmin/"
+
+/// Settings for [[DatabaseAdminClient.new]].
+pub struct AdminConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// How long to wait for a database to be created or changed. Adding an index to a large table
+    /// can take hours. When the time is up the change still goes ahead. Zero means no limit.
+    pub operation_timeout_ms: u64 = 1_800_000,
+}
+
+/// Creates, changes and deletes databases. Close it with [[DatabaseAdminClient.close]].
+pub struct DatabaseAdminClient {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv timeout_ms: u64,
+    priv operation_timeout_ms: u64,
+}
+
+/// Connects on first use. Honours `SPANNER_EMULATOR_HOST`, as [[Client.new]] does.
+pub fn DatabaseAdminClient.new(move config: AdminConfig = AdminConfig {}) -> DatabaseAdminClient
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    let AdminConfig { credentials, endpoint, timeout_ms, operation_timeout_ms } = move config
+    let conn = connect(move credentials, move endpoint)?
+    DatabaseAdminClient { conn: std.sync.Mutex.new(move conn), timeout_ms, operation_timeout_ms }
+}
+
+pub fn DatabaseAdminClient.close(move a: DatabaseAdminClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let DatabaseAdminClient { conn, .. } = move a
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+/// Creates the database called `id` in `instance`, such as `projects/P/instances/I`, together
+/// with any `CREATE TABLE` and similar statements, and waits until it is ready.
+pub fn DatabaseAdminClient.create_database(a: DatabaseAdminClient, instance: str, id: str, statements: [str] = [])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if id.len() == 0 || id.contains("`") { fail invalid("\"$id\" cannot be the name of a database") }
+    let request = googleapis.spanner.admin.database.v1.CreateDatabaseRequest { parent: instance.clone(), create_statement: "CREATE DATABASE `$id`" }
+    for s in statements { request.extra_statements.push(s.clone()) }
+    let bytes: Vec<u8> = a.call("CreateDatabase", request.encode().view_of(), routing("parent", instance), false)?
+    a.wait(bytes.view_of())?
+}
+
+/// Runs statements such as `CREATE TABLE` and `CREATE INDEX` in order, and waits for them. If
+/// one fails, those before it stay.
+pub fn DatabaseAdminClient.update_database_ddl(a: DatabaseAdminClient, database: str, statements: [str])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.spanner.admin.database.v1.UpdateDatabaseDdlRequest { database: database.clone() }
+    for s in statements { request.statements.push(s.clone()) }
+    let bytes: Vec<u8> = a.call("UpdateDatabaseDdl", request.encode().view_of(), routing("database", database), false)?
+    a.wait(bytes.view_of())?
+}
+
+/// The statements that would create the database's tables and indexes as they are now.
+pub fn DatabaseAdminClient.get_database_ddl(a: DatabaseAdminClient, database: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.spanner.admin.database.v1.GetDatabaseDdlRequest { database: database.clone() }
+    let bytes: Vec<u8> = a.call("GetDatabaseDdl", request.encode().view_of(), routing("database", database), true)?
+    decoded(try googleapis.spanner.admin.database.v1.GetDatabaseDdlResponse.decode(bytes.view_of(), wire_limits()))?.statements.clone()
+}
+
+/// The full names of the databases in `instance`.
+pub fn DatabaseAdminClient.list_databases(a: DatabaseAdminClient, instance: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let names: Vec<str> = []
+    let request = googleapis.spanner.admin.database.v1.ListDatabasesRequest { parent: instance.clone() }
+    loop {
+        let bytes: Vec<u8> = a.call("ListDatabases", request.encode().view_of(), routing("parent", instance), true)?
+        let reply = decoded(try googleapis.spanner.admin.database.v1.ListDatabasesResponse.decode(bytes.view_of(), wire_limits()))?
+        for d in reply.databases { names.push(d.name.clone()) }
+        if reply.next_page_token.len() == 0 { return names }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// Deletes the database and everything in it.
+pub fn DatabaseAdminClient.drop_database(a: DatabaseAdminClient, database: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.spanner.admin.database.v1.DropDatabaseRequest { database: database.clone() }
+    let _ = a.call("DropDatabase", request.encode().view_of(), routing("database", database), true)?
+}
+
+priv fn DatabaseAdminClient.call(a: DatabaseAdminClient, method: str, request: [u8], params: str, idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let options = auth.internal.CallOptions { timeout_ms: a.timeout_ms, idempotent, headers: [("x-goog-request-params", params.clone())] }
+    a.conn.with { mut conn => conn.unary("$ADMIN_SERVICE$method", request, options)? }
+}
+
+/// Waits for the operation in `bytes` to finish.
+priv fn DatabaseAdminClient.wait(a: DatabaseAdminClient, bytes: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(a.operation_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    let op = decoded(try googleapis.longrunning.Operation.decode(bytes, wire_limits()))?
+    let name: str = op.name.clone()
+    while !op.done {
+        if !backoff.pause(deadline) { fail grpc.Status.deadline_exceeded("Google is still working on $name") }
+        let request = googleapis.longrunning.GetOperationRequest { name: name.clone() }
+        let options = auth.internal.CallOptions { timeout_ms: a.timeout_ms, idempotent: true, headers: [("x-goog-request-params", routing("name", name))] }
+        let reply: Vec<u8> = a.conn.with { mut conn => conn.unary("/google.longrunning.Operations/GetOperation", request.encode().view_of(), options)? }
+        op = decoded(try googleapis.longrunning.Operation.decode(reply.view_of(), wire_limits()))?
+    }
+    if op.result is .Some(.Error(s)) { fail grpc.Status.new(grpc.Code.from_u8(s.code.to_u8()) ?? .Unknown, s.message) }
+}

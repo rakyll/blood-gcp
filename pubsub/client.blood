@@ -1,0 +1,126 @@
+/// Pub/Sub, for publishing messages to topics, and receiving them through subscriptions.
+///
+/// Every error is a [[grpc.Status]].
+namespace pubsub
+
+priv const HOST: str = "pubsub.googleapis.com"
+priv const PUBLISHER: str = "/google.pubsub.v1.Publisher/"
+priv const SUBSCRIBER: str = "/google.pubsub.v1.Subscriber/"
+priv const MAX_REPLY_BYTES: u64 = 67_108_864
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use, such as `europe-west1-pubsub.googleapis.com`. Messages with an
+    /// ordering key keep their order only if all are published through the same region.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+}
+
+/// A connection to Pub/Sub. Close it with [[Client.close]].
+pub struct Client {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv dial: Dial,
+    priv project: str,
+    priv timeout_ms: u64,
+}
+
+/// What it takes to make another connection.
+priv struct Dial { creds: auth.Credentials, address: str, emulator: bool }
+
+/// A client for the project called `project`. Connects on first use. If the environment variable
+/// `PUBSUB_EMULATOR_HOST` is set, uses that emulator, without auth.
+pub fn Client.new(project: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    if project.len() == 0 || project.contains("/") { fail invalid("\"$project\" is not a project; it should look like my-project") }
+    let ClientConfig { credentials, endpoint, timeout_ms } = move config
+    let dial: Dial = if std.sys.Env.var_non_empty("PUBSUB_EMULATOR_HOST") is .Some(address) {
+        Dial { creds: auth.Credentials.anonymous(), address, emulator: true }
+    } else {
+        let creds: auth.Credentials = match move credentials {
+            .Some(c) => c,
+            .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+        }
+        Dial { creds, address: endpoint ?? HOST, emulator: false }
+    }
+    let conn = connect(dial)?
+    Client { conn: std.sync.Mutex.new(move conn), dial, project: project.clone(), timeout_ms }
+}
+
+priv fn connect(d: Dial) -> auth.internal.Conn fails { grpc.Status } {
+    let to = if d.emulator { auth.internal.Endpoint.emulator(d.address)? } else { auth.internal.Endpoint.google(d.address)? }
+    auth.internal.Conn.new(move to, d.creds.clone())?
+}
+
+/// Closes the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { conn, .. } = move c
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+priv fn call(c: Client, method: str, request: [u8], params: str, idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let options = call_options(params, c.timeout_ms, idempotent)
+    c.conn.with { mut conn => conn.unary(method, request, options)? }
+}
+
+priv fn call_options(params: str, timeout_ms: u64, idempotent: bool) -> auth.internal.CallOptions {
+    auth.internal.CallOptions { timeout_ms, idempotent, headers: [("x-goog-request-params", params.clone())] }
+}
+
+/// The `x-goog-request-params` header, by which Google routes a request.
+priv fn routing(key: str, value: str) -> str {
+    let out: str = "$key="
+    std.url.encode_form_bytes(mut out, value)
+    out
+}
+
+/// `projects/P/topics/T`, from that or just `T`.
+priv fn full_name(c: Client, kind: str, name: str) -> str fails { grpc.Status } {
+    if name.starts_with("projects/") && name.contains("/$kind/") { return name.clone() }
+    if name.len() == 0 || name.contains("/") { fail invalid("\"$name\" is not a name in $kind") }
+    "projects/${c.project}/$kind/$name"
+}
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("the server sent an invalid reply: $what") }
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail bad_reply("$e") }
+}
+
+priv fn time_from_proto(t: Option<googleapis.protobuf.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(x) = t else { return .None }
+    // Years outside 1677 to 2262 do not fit.
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Timestamp { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}
+
+priv fn time_to_proto(t: std.time.Timestamp) -> googleapis.protobuf.Timestamp {
+    let nanos: i64 = t.ns % 1_000_000_000
+    let seconds: i64 = t.ns / 1_000_000_000
+    if nanos < 0 { nanos += 1_000_000_000; seconds -= 1 }
+    googleapis.protobuf.Timestamp { seconds, nanos: nanos.to_i32() }
+}
+
+priv fn duration_to_proto(d: Option<std.time.Duration>) -> Option<googleapis.protobuf.Duration> {
+    let .Some(x) = d else { return .None }
+    .Some(googleapis.protobuf.Duration { seconds: x.ns / 1_000_000_000, nanos: (x.ns % 1_000_000_000).to_i32() })
+}
+
+priv fn duration_from_proto(d: Option<googleapis.protobuf.Duration>) -> Option<std.time.Duration> {
+    let .Some(x) = d else { return .None }
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Duration { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}

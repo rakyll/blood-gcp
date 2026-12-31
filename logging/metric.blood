@@ -1,0 +1,101 @@
+/// Metrics, which count entries as they arrive.
+namespace logging
+
+/// Counts the entries that match. In Cloud Monitoring it is called
+/// `logging.googleapis.com/user/ID`.
+@derive(std.Eq, std.Show)
+pub struct Metric {
+    /// Up to 100 characters, such as `errors` or `shop/orders`.
+    pub id: str,
+    /// Which entries to count, such as `severity>=ERROR`.
+    pub filter: str,
+    pub description: str = "",
+    /// It counts nothing.
+    pub disabled: bool = false,
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+    /// Not settable.
+    pub updated: Option<std.time.Timestamp> = .None,
+}
+
+/// Changes for [[Client.update_metric]]. Anything left as `.None` stays as it is.
+@derive(std.Eq, std.Show)
+pub struct MetricToUpdate {
+    pub filter: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub disabled: Option<bool> = .None,
+}
+
+/// Creates a metric. It counts only entries that arrive from now on. After an `.Unavailable`
+/// error it may or may not exist.
+pub fn Client.create_metric(c: Client, metric: Metric) -> Metric
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let _ = item_path(c.project, "metrics", metric.id)?
+    let parent: str = "projects/${c.project}"
+    let pb = googleapis.logging.v2.LogMetric { name: metric.id.clone(), filter: metric.filter.clone(), description: metric.description.clone(), disabled: metric.disabled }
+    let request = googleapis.logging.v2.CreateLogMetricRequest { parent: parent.clone(), metric: .Some(pb) }
+    let bytes: Vec<u8> = call(c, "${METRICS}CreateLogMetric", request.encode().view_of(), routing("parent", parent), false)?
+    metric_from_proto(decoded(try googleapis.logging.v2.LogMetric.decode(bytes.view_of(), wire_limits()))?)
+}
+
+pub fn Client.metric(c: Client, id: str) -> Metric
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } { metric_from_proto(read_metric(c, id)?) }
+
+/// Changes some settings of a metric and returns them all. If someone else changes it at the same
+/// moment, one of the two changes may be lost.
+pub fn Client.update_metric(c: Client, id: str, changes: MetricToUpdate) -> Metric
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    // Google replaces the whole metric, so start from what is there. That includes settings this
+    // client does not know, such as labels.
+    let pb = read_metric(c, id)?
+    if changes.filter is .Some(x) { pb.filter = x.clone() }
+    if changes.description is .Some(x) { pb.description = x.clone() }
+    if changes.disabled is .Some(x) { pb.disabled = x }
+    let path: str = item_path(c.project, "metrics", id)?
+    let request = googleapis.logging.v2.UpdateLogMetricRequest { metric_name: path.clone(), metric: .Some(pb) }
+    let bytes: Vec<u8> = call(c, "${METRICS}UpdateLogMetric", request.encode().view_of(), routing("metric_name", path), true)?
+    metric_from_proto(decoded(try googleapis.logging.v2.LogMetric.decode(bytes.view_of(), wire_limits()))?)
+}
+
+pub fn Client.delete_metric(c: Client, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = item_path(c.project, "metrics", id)?
+    let request = googleapis.logging.v2.DeleteLogMetricRequest { metric_name: path.clone() }
+    let _ = call(c, "${METRICS}DeleteLogMetric", request.encode().view_of(), routing("metric_name", path), false)?
+}
+
+/// The project's own metrics.
+pub fn Client.metrics(c: Client) -> Vec<Metric>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<Metric> = []
+    let parent: str = "projects/${c.project}"
+    let token: str = ""
+    loop {
+        let request = googleapis.logging.v2.ListLogMetricsRequest { parent: parent.clone(), page_token: token.clone(), page_size: 1_000 }
+        let bytes: Vec<u8> = call(c, "${METRICS}ListLogMetrics", request.encode().view_of(), routing("parent", parent), true)?
+        let reply = decoded(try googleapis.logging.v2.ListLogMetricsResponse.decode(bytes.view_of(), wire_limits()))?
+        for pb in reply.metrics { out.push(metric_from_proto(pb)) }
+        if reply.next_page_token.len() == 0 { return out }
+        token = reply.next_page_token.clone()
+    }
+}
+
+priv fn read_metric(c: Client, id: str) -> googleapis.logging.v2.LogMetric
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = item_path(c.project, "metrics", id)?
+    let request = googleapis.logging.v2.GetLogMetricRequest { metric_name: path.clone() }
+    let bytes: Vec<u8> = call(c, "${METRICS}GetLogMetric", request.encode().view_of(), routing("metric_name", path), true)?
+    // Keeps what it does not know, for update_metric to send back.
+    let limits = proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: false }
+    decoded(try googleapis.logging.v2.LogMetric.decode(bytes.view_of(), limits))?
+}
+
+priv fn metric_from_proto(pb: googleapis.logging.v2.LogMetric) -> Metric {
+    Metric { id: pb.name.clone(), filter: pb.filter.clone(), description: pb.description.clone(), disabled: pb.disabled, created: time_from_proto(pb.create_time), updated: time_from_proto(pb.update_time) }
+}

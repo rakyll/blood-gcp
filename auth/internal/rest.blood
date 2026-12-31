@@ -1,0 +1,181 @@
+/// JSON over HTTPS, for Google's services without gRPC. Not a public API. Use a client such as
+/// `bigquery.Client`. May change at any time.
+namespace auth.internal
+
+priv const MAX_REST_REPLY_BYTES: u64 = 134_217_728
+
+/// How to reach one service.
+pub struct Rest {
+    creds: std.sync.Mutex<auth.Credentials>,
+    /// Such as `https://bigquery.googleapis.com/bigquery/v2`.
+    base: str,
+    /// The service's name, for errors.
+    service: str,
+    timeout_ms: u64,
+}
+
+/// Refuses to send credentials to a `base` that is not HTTPS.
+pub fn Rest.new(service: str, base: str, move creds: auth.Credentials, timeout_ms: u64) -> Rest fails { grpc.Status } {
+    if !base.starts_with("https://") && !creds.is_anonymous() {
+        fail grpc.Status.failed_precondition("refusing to send credentials over an unencrypted connection")
+    }
+    Rest { creds: std.sync.Mutex.new(move creds), base: base.clone(), service: service.clone(), timeout_ms }
+}
+
+pub fn Rest.close(move r: Rest) {
+    let Rest { creds, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move creds)
+}
+
+/// Sends one request to `path` and returns the JSON that comes back. `repeatable` says that
+/// carrying it out twice does no harm.
+pub fn Rest.call(r: Rest, method: http.Method, path: str, body: str, repeatable: bool) -> str needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let url: str = "${r.base}/$path"
+    let deadline: u64 = deadline_after(r.timeout_ms)
+    let backoff = Backoff.new()
+    loop {
+        let again: bool = false
+        try {
+            break call_once(r, method, url, body, repeatable, deadline, mut again)?
+        } catch { err => if !again || !backoff.pause(deadline) { fail err } }
+    }
+}
+
+/// Sets `again` when it failed in a way that may pass.
+priv fn call_once(r: Rest, method: http.Method, url: str, body: str, repeatable: bool, deadline: u64, mut again: bool) -> str needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let token: Option<str> = r.creds.with { mut creds => try { creds.bearer()? } catch { err => fail auth_status(err) } }
+    let quota: Option<str> = r.creds.with { mut creds => creds.quota_project() }
+    let headers: Vec<(str, str)> = [("User-Agent", "blood-gcp/0.1.0"), ("Accept", "application/json")]
+    if quota is .Some(project) { headers.push(("X-Goog-User-Project", project.clone())) }
+    let total_ms: u64 = 0
+    if deadline != std.u64.MAX {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { fail grpc.Status.deadline_exceeded("the call took too long") }
+        total_ms = (deadline - now) / 1_000_000 + 1
+    }
+    let options = http.RequestOptions {
+        bearer: token,
+        headers,
+        timeout: .Some(http.ClientTimeout { headers_ms: 60_000, total_ms, idle_ms: 60_000 }),
+        max_response_bytes: .Some(MAX_REST_REPLY_BYTES),
+    }
+    if !(method is .Get || method is .Post || method is .Put || method is .Patch || method is .Delete) { fail grpc.Status.internal("this kind of request is not supported") }
+    let reply: http.ClientResponse = try {
+        match method {
+            .Post => http.Client.post(url, .Json { data: body.clone() }, options)?,
+            .Put => http.Client.put(url, .Json { data: body.clone() }, options)?,
+            .Patch => http.Client.patch(url, .Json { data: body.clone() }, options)?,
+            .Delete => http.Client.delete(url, options)?,
+            _ => http.Client.get(url, options)?,
+        }
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            let reached: bool = !(kind is .Connect { .. } || kind is .Dns { .. })
+            let lasting: bool = kind is .Insecure || kind is .PrivateAddress { .. } || kind is .InvalidUrl { .. } || kind is .InvalidHeader { .. } || kind is .Cancelled || kind is .Tls { .. }
+            again = !lasting && (repeatable || !reached)
+            if kind is .Cancelled { fail grpc.Status.cancelled("the call was cancelled") }
+            if kind is .Insecure || kind is .PrivateAddress { .. } {
+                fail grpc.Status.failed_precondition("this program's http.Client refuses $url; an emulator needs one that allows plain HTTP and private addresses")
+            }
+            if kind is .Timeout { .. } { fail grpc.Status.deadline_exceeded("the call took too long") }
+            fail grpc.Status.unavailable("cannot reach ${r.service}: $kind")
+        },
+        http.ClientError.Response { kind, .. } => {
+            again = repeatable && !(kind is .BodyTooLarge { .. })
+            fail grpc.Status.unavailable("the reply broke off: $kind")
+        },
+    }
+    let text: str = std.text.from_utf8_lossy(reply.body.view_of())
+    if reply.is_ok() { return text }
+    let refusal: Refusal = std.json.decode<Refusal>(text) ?? Refusal {}
+    let reason: str = if refusal.error.errors.len() > 0 { refusal.error.errors[0].reason.clone() } else { "" }
+    let busy: bool = reply.status == 429 || reply.status == 503 || reason == "rateLimitExceeded" || reason == "userRateLimitExceeded" || reason == "backendError"
+    again = busy || (repeatable && reply.status >= 500)
+    let message: str = if refusal.error.message.len() > 0 { refusal.error.message.clone() } else { "${r.service} answered HTTP ${reply.status}" }
+    fail grpc.Status.new(code_for(reply.status, reason), message)
+}
+
+@derive(std.Json)
+priv struct Refusal { error: RefusalBody = RefusalBody {} }
+
+@derive(std.Json)
+priv struct RefusalBody { message: str = "", errors: Vec<RefusalReason> = [] }
+
+@derive(std.Json)
+priv struct RefusalReason { reason: str = "" }
+
+/// What a refusal means, from the HTTP status and the reason Google gives.
+pub fn code_for(status: u16, reason: str) -> grpc.Code {
+    match reason {
+        "rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded" | "resourcesExceeded" | "billingTierLimitExceeded" | "bytesBilledLimitExceeded" | "responseTooLarge" => return .ResourceExhausted,
+        "accessDenied" | "billingNotEnabled" | "blocked" => return .PermissionDenied,
+        "notFound" => return .NotFound,
+        "duplicate" | "alreadyExists" => return .AlreadyExists,
+        "invalid" | "invalidQuery" => return .InvalidArgument,
+        "resourceInUse" | "resourceInUseByAnotherResource" | "resourceNotReady" | "operationInProgress" | "tableUnavailable" => return .FailedPrecondition,
+        "stopped" => return .Cancelled,
+        "timeout" => return .DeadlineExceeded,
+        _ => (),
+    }
+    match status {
+        400 => .InvalidArgument,
+        401 => .Unauthenticated,
+        403 => .PermissionDenied,
+        404 => .NotFound,
+        409 => .AlreadyExists,
+        412 => .FailedPrecondition,
+        429 => .ResourceExhausted,
+        500 => .Internal,
+        501 => .Unimplemented,
+        502 | 503 => .Unavailable,
+        504 => .DeadlineExceeded,
+        _ => .Unknown,
+    }
+}
+
+// ---- JSON --------------------------------------------------------------------------------
+
+pub fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// An object, from names and values that are JSON already.
+pub fn object(fields: [(str, str)]) -> str {
+    let out: str = "{"
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(quoted(fields[i].0))
+        out.push(":")
+        out.push(fields[i].1)
+    }
+    out.push("}")
+    out
+}
+
+pub fn array(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+/// `?a=b&c=d`, leaving out what is empty.
+pub fn query_string(params: [(str, str)]) -> str {
+    let out: str = ""
+    for p in params {
+        if p.1.len() == 0 { continue }
+        out.push(if out.len() == 0 { "?" } else { "&" })
+        out.push(p.0)
+        out.push("=")
+        std.url.encode_component(mut out, p.1)
+    }
+    out
+}
+
+/// Names go into addresses, so they may not hold anything that would lead elsewhere.
+pub fn check_name(name: str, kind: str) fails { grpc.Status } {
+    let bad: bool = name.len() == 0 || name == "." || name == ".."
+    for ch in ["/", "?", "#", "%", "\\", " ", "\"", "\r", "\n"] { if name.contains(ch) { bad = true } }
+    if bad { fail grpc.Status.invalid_argument("\"$name\" is not a $kind name") }
+}

@@ -1,0 +1,94 @@
+/// Filters, which choose the cells a read returns or a conditional mutation tests. Patterns use
+/// RE2 syntax and must match the whole key, name or value.
+namespace bigtable
+
+pub struct Filter { priv pb: googleapis.bigtable.v2.RowFilter }
+
+priv fn filter(move f: googleapis.bigtable.v2.RowFilter_Filter) -> Filter {
+    Filter { pb: googleapis.bigtable.v2.RowFilter { filter: .Some(move f) } }
+}
+
+priv fn filter_protos(move filters: Vec<Filter>) -> Vec<googleapis.bigtable.v2.RowFilter> {
+    let out: Vec<googleapis.bigtable.v2.RowFilter> = []
+    for f in filters { out.push(f.pb.clone()) }
+    out
+}
+
+/// Applies filters in turn, each to what the one before let through.
+pub fn chain_filters(move filters: Vec<Filter>) -> Filter {
+    filter(.Chain(googleapis.bigtable.v2.RowFilter_Chain { filters: filter_protos(move filters) }))
+}
+
+/// Applies every filter to the same cells and merges the results.
+pub fn interleave_filters(move filters: Vec<Filter>) -> Filter {
+    filter(.Interleave(googleapis.bigtable.v2.RowFilter_Interleave { filters: filter_protos(move filters) }))
+}
+
+/// Applies `yes` to rows where `predicate` matches a cell and `no` to the rest; `.None` returns
+/// nothing. Slow, and `predicate` is not evaluated atomically with the other two.
+pub fn condition_filter(move predicate: Filter, move yes: Option<Filter>, move no: Option<Filter>) -> Filter {
+    filter(.Condition(std.Box.new(googleapis.bigtable.v2.RowFilter_Condition {
+        predicate_filter: .Some(std.Box.new(predicate.pb)),
+        true_filter: boxed(move yes),
+        false_filter: boxed(move no),
+    })))
+}
+
+priv fn boxed(move f: Option<Filter>) -> Option<std.Box<googleapis.bigtable.v2.RowFilter>> {
+    match move f { .Some(x) => .Some(std.Box.new(x.pb.clone())), .None => .None }
+}
+
+/// Rows whose key matches `pattern`. Reading a [[prefix_range]] is faster where it will do.
+pub fn row_key_filter(pattern: [u8]) -> Filter { filter(.RowKeyRegexFilter(pattern.to_vec())) }
+
+/// Cells whose family name matches `pattern`.
+pub fn family_filter(pattern: str) -> Filter { filter(.FamilyNameRegexFilter(pattern.clone())) }
+
+/// Cells whose column name, without its family, matches `pattern`.
+pub fn column_filter(pattern: [u8]) -> Filter { filter(.ColumnQualifierRegexFilter(pattern.to_vec())) }
+
+/// Cells whose value matches `pattern`.
+pub fn value_filter(pattern: [u8]) -> Filter { filter(.ValueRegexFilter(pattern.to_vec())) }
+
+/// The most recent `n` cells in each column.
+pub fn latest_n_filter(n: i32) -> Filter { filter(.CellsPerColumnLimitFilter(n)) }
+
+/// Skips the first `n` cells of each row.
+pub fn cells_per_row_offset_filter(n: i32) -> Filter { filter(.CellsPerRowOffsetFilter(n)) }
+
+/// Only the first `n` cells of each row.
+pub fn cells_per_row_limit_filter(n: i32) -> Filter { filter(.CellsPerRowLimitFilter(n)) }
+
+/// Cells written at or after `start` and before `end`. A zero `end` means no limit.
+pub fn timestamp_range_filter(start: Timestamp, end: Timestamp) -> Filter {
+    filter(.TimestampRangeFilter(timestamp_range(start, end)))
+}
+
+/// Columns of `family` from `start` up to but not including `end`; an empty `end` means no limit.
+pub fn column_range_filter(family: str, start: [u8], end: [u8]) -> Filter {
+    let r = googleapis.bigtable.v2.ColumnRange { family_name: family.clone() }
+    if start.len() > 0 { r.start_qualifier = .Some(.StartQualifierClosed(start.to_vec())) }
+    if end.len() > 0 { r.end_qualifier = .Some(.EndQualifierOpen(end.to_vec())) }
+    filter(.ColumnRangeFilter(move r))
+}
+
+/// Values from `start` up to but not including `end`; an empty `end` means no limit.
+pub fn value_range_filter(start: [u8], end: [u8]) -> Filter {
+    let r = googleapis.bigtable.v2.ValueRange {}
+    if start.len() > 0 { r.start_value = .Some(.StartValueClosed(start.to_vec())) }
+    if end.len() > 0 { r.end_value = .Some(.EndValueOpen(end.to_vec())) }
+    filter(.ValueRangeFilter(move r))
+}
+
+/// Replaces every value with an empty one, for when only keys and columns matter.
+pub fn strip_value_filter() -> Filter { filter(.StripValueTransformer(true)) }
+
+/// Adds `label` to every cell, to tell apart the branches of [[interleave_filters]].
+pub fn label_filter(label: str) -> Filter { filter(.ApplyLabelTransformer(label.clone())) }
+
+/// Each row with probability `p`, between zero and one exclusive.
+pub fn row_sample_filter(p: f64) -> Filter { filter(.RowSampleFilter(p)) }
+
+pub fn pass_all_filter() -> Filter { filter(.PassAllFilter(true)) }
+
+pub fn block_all_filter() -> Filter { filter(.BlockAllFilter(true)) }

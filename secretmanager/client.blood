@@ -1,0 +1,148 @@
+/// Secret Manager, for storing passwords, keys and other secrets, and reading them back.
+///
+/// Every error is a [[grpc.Status]].
+namespace secretmanager
+
+priv const HOST: str = "secretmanager.googleapis.com"
+priv const SERVICE: str = "/google.cloud.secretmanager.v1.SecretManagerService/"
+priv const MAX_REPLY_BYTES: u64 = 16_777_216
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use. Regional secrets need their region's, such as
+    /// `secretmanager.europe-west1.rep.googleapis.com`. For a local test server, start it with
+    /// `http://` and use [[auth.Credentials.anonymous]]; nothing else is sent unencrypted.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+}
+
+/// A connection to Secret Manager. Close it with [[Client.close]].
+pub struct Client {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv timeout_ms: u64,
+}
+
+/// Connects on first use.
+pub fn Client.new(move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    let ClientConfig { credentials, endpoint, timeout_ms } = move config
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let host: str = endpoint ?? HOST
+    let to = if host.starts_with("http://") { auth.internal.Endpoint.emulator(host["http://".len()..host.len()])? } else { auth.internal.Endpoint.google(host)? }
+    Client { conn: std.sync.Mutex.new(auth.internal.Conn.new(move to, move creds)?), timeout_ms }
+}
+
+/// Closes the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { conn, .. } = move c
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+// ---- Secret data -------------------------------------------------------------------------
+
+/// What a version holds. It cannot be printed or compared, so that it does not end up in a log
+/// by accident; use `data` or [[Payload.text]].
+pub struct Payload {
+    /// The version that was read, with its number even if `latest` was asked for.
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+/// The data as text. Fails if it is not UTF-8.
+pub fn Payload.text(p: Payload) -> str fails { grpc.Status } {
+    try { std.text.from_utf8(p.data.clone())? } catch { _ => fail grpc.Status.failed_precondition("${p.name} is not text") }
+}
+
+/// Reads a secret. `version` looks like `projects/P/secrets/S/versions/3`, where the number may
+/// also be `latest` or an alias. Its checksum is verified.
+pub fn Client.access_secret_version(c: Client, version: str) -> Payload
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_name(version, "/versions/")?
+    let request = googleapis.cloud.secretmanager.v1.AccessSecretVersionRequest { name: version.clone() }
+    let bytes: Vec<u8> = call(c, "AccessSecretVersion", request.encode().view_of(), "name", version, true)?
+    let reply = decoded(try googleapis.cloud.secretmanager.v1.AccessSecretVersionResponse.decode(bytes.view_of(), wire_limits()))?
+    let .Some(payload) = reply.payload else { fail bad_reply("no payload") }
+    if payload.data_crc32c is .Some(sum) && sum != std.hash.crc32c(payload.data.view_of()).to_i64() {
+        fail grpc.Status.new(.DataLoss, "$version was damaged on the way: its checksum does not match")
+    }
+    Payload { name: reply.name.clone(), data: payload.data.clone() }
+}
+
+/// Stores `data` as a new version of `secret`, such as `projects/P/secrets/S`, and enables it.
+/// At most 64 KiB. After an `.Unavailable` error it may or may not have been stored.
+pub fn Client.add_secret_version(c: Client, secret: str, data: [u8]) -> SecretVersion
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_name(secret, "/secrets/")?
+    let payload = googleapis.cloud.secretmanager.v1.SecretPayload { data: data.to_vec(), data_crc32c: .Some(std.hash.crc32c(data).to_i64()) }
+    let request = googleapis.cloud.secretmanager.v1.AddSecretVersionRequest { parent: secret.clone(), payload: .Some(payload) }
+    version_call(c, "AddSecretVersion", request.encode().view_of(), "parent", secret, false)?
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+priv fn call(c: Client, method: str, request: [u8], key: str, name: str, idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let params: str = "$key="
+    std.url.encode_form_bytes(mut params, name)
+    let options = auth.internal.CallOptions { timeout_ms: c.timeout_ms, idempotent, headers: [("x-goog-request-params", params)] }
+    c.conn.with { mut conn => conn.unary("$SERVICE$method", request, options)? }
+}
+
+priv fn version_call(c: Client, method: str, request: [u8], key: str, name: str, idempotent: bool) -> SecretVersion
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let bytes: Vec<u8> = call(c, method, request, key, name, idempotent)?
+    version_from_proto(decoded(try googleapis.cloud.secretmanager.v1.SecretVersion.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// Catches short names such as `my-secret`, which Google answers with a confusing refusal.
+priv fn check_name(name: str, part: str) fails { grpc.Status } {
+    if !name.starts_with("projects/") || !name.contains(part) || name.ends_with("/") {
+        let like: str = if part == "/versions/" { "projects/P/secrets/S/versions/latest" } else if part == "/secrets/" { "projects/P/secrets/S" } else { "projects/P" }
+        fail grpc.Status.invalid_argument("\"$name\" is not a full name; it should look like $like")
+    }
+}
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("the server sent an invalid reply: $what") }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail bad_reply("$e") }
+}
+
+priv fn time_from_proto(t: Option<googleapis.protobuf.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(x) = t else { return .None }
+    // Years outside 1677 to 2262 do not fit.
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Timestamp { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}
+
+priv fn time_to_proto(t: std.time.Timestamp) -> googleapis.protobuf.Timestamp {
+    let nanos: i64 = t.ns % 1_000_000_000
+    let seconds: i64 = t.ns / 1_000_000_000
+    if nanos < 0 { nanos += 1_000_000_000; seconds -= 1 }
+    googleapis.protobuf.Timestamp { seconds, nanos: nanos.to_i32() }
+}
+
+priv fn duration_to_proto(d: std.time.Duration) -> googleapis.protobuf.Duration {
+    googleapis.protobuf.Duration { seconds: d.ns / 1_000_000_000, nanos: (d.ns % 1_000_000_000).to_i32() }
+}
+
+priv fn duration_from_proto(d: Option<googleapis.protobuf.Duration>) -> Option<std.time.Duration> {
+    let .Some(x) = d else { return .None }
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Duration { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}

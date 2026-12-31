@@ -1,0 +1,261 @@
+/// The Logging client against an imitation of Google's service, described in the Logging test
+/// server's `main.go`, since Google has no emulator for it. Run with `./test.sh`, which starts it;
+/// without it these tests are skipped.
+namespace gcp_tests
+
+priv fn logging_at(address: str, project: str) -> logging.Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    logging.Client.new(project, logging.ClientConfig { credentials: .Some(auth.Credentials.anonymous()), endpoint: .Some("http://$address") })?
+}
+
+priv fn texts(client: logging.Client, filter: str = "") -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<str> = []
+    let found = client.entries(filter)
+    while found.next()? is .Some(e) { out.push(match e.payload { .Text(x) | .Json(x) => x.clone(), .Proto(kind, _) => kind.clone() }) }
+    out
+}
+
+test "log entries come back as they were written" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        let client = logging_at(address, "whole")?
+        defer logging.Client.close(move client)
+        let at = std.time.parse_rfc3339("2020-01-02T03:04:05.123456789Z")?
+        let full = logging.Entry {
+            payload: .Json("{\"a\":[1,2.5,null],\"user\":\"Zoë\"}"), severity: .Critical, timestamp: .Some(at), labels: [("k", "entry"), ("own", "1")], insert_id: "me",
+            http_request: .Some(logging.HttpRequest { method: "GET", url: "https://example.com/", status: 503, request_size: 1, response_size: 2, user_agent: "ua", remote_ip: "::1", server_ip: "::2", referer: "r", protocol: "HTTP/2", latency: .Some(std.time.millis(1_500)), cache_hit: true }),
+            operation: .Some(logging.Operation { id: "op", producer: "p", first: true, last: true }), trace: "projects/whole/traces/1", span_id: "2", trace_sampled: true,
+            source_location: .Some(logging.SourceLocation { file: "a.blood", line: 3, function: "main" }),
+        }
+        let resource = logging.Resource { type: "gce_instance", labels: [("instance_id", "7"), ("zone", "z")] }
+        let logger = client.logger("dir/app", logging.LoggerConfig { resource: .Some(resource.clone()), labels: [("k", "logger"), ("shared", "1")] })
+        logger.log_sync(full)?
+        client.logger("plain").log_sync(logging.text_entry(.Info, "hello"))?
+
+        // The entry is old, so its time has to be asked for.
+        let found = client.entries("timestamp >= \"2020-01-01T00:00:00Z\"")
+        let .Some(got) = found.next()? else { fail grpc.Status.not_found("the entry") }
+        assert got.received is .Some(_)
+        let want = full.clone()
+        want.labels = [("k", "entry"), ("own", "1"), ("shared", "1")]
+        want.resource = .Some(resource.clone())
+        want.log_id = "dir/app"
+        want.received = got.received
+        assert got == want
+        let .Some(second) = found.next()? else { fail grpc.Status.not_found("the entry") }
+        assert second.payload == .Text("hello") && second.severity is .Info && second.log_id == "plain" && second.insert_id.len() > 0
+        assert second.resource == .Some(logging.Resource { type: "global", labels: [("project_id", "whole")] })
+        assert second.timestamp is .Some(t) && std.sys.Clock.wall().ns - t.ns < 60_000_000_000
+        assert found.next()? is .None && found.next()? is .None
+        assert texts(client)? == ["hello"]
+    }
+}
+
+/// Leaves the last entry for `close` to send.
+priv fn many_entries(address: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto, std.r#test.Asserts }
+    fails { grpc.Status } {
+    let client = logging_at(address, "many")?
+    defer logging.Client.close(move client)
+    let logger = client.logger("app")
+    let at = std.sys.Clock.wall()
+    let want: Vec<str> = []
+    for i in 0..2_500 {
+        // All at one moment, so that only their IDs give the order.
+        logger.log(logging.Entry { payload: .Text("$i"), timestamp: .Some(at) })
+        want.push("$i")
+    }
+    client.flush()?
+    client.flush()?
+    assert texts(client)? == want
+    let newest = client.entries()
+    newest.newest_first = true
+    newest.page_size = 7
+    assert newest.next()? is .Some(e) && e.payload == .Text("2499")
+
+    logger.log(logging.text_entry(.Error, "first"))
+    std.sys.Clock.sleep(std.time.millis(1_100))
+    logger.log(logging.text_entry(.Error, "second"))
+    assert texts(client, "severity>=ERROR")? == ["first", "second"]
+    logger.log(logging.text_entry(.Alert, "last"))
+    assert texts(client, "severity>=ALERT")?.len() == 0
+}
+
+test "log entries are collected, sent once and kept in order" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        many_entries(address)?
+        let after = logging_at(address, "many")?
+        defer logging.Client.close(move after)
+        assert texts(after, "severity>=ALERT")? == ["last"]
+    }
+}
+
+test "log entries that cannot be written are reported by flush" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        let client = logging_at(address, "failing")?
+        defer logging.Client.close(move client)
+        let logger = client.logger("app")
+        for text in ["a", "bad", "b"] { logger.log(logging.text_entry(.Default, text)) }
+        assert code_of(try client.flush()) is .Some(.InvalidArgument)
+        client.flush()?
+        assert texts(client)? == ["a", "b"]
+
+        logger.log(logging.json_entry(.Default, "not json"))
+        logger.log(logging.text_entry(.Default, "c"))
+        assert (try client.flush()) is .Err(err) && err.message.contains("JSON")
+        assert texts(client)? == ["a", "b", "c"]
+        client.logger("no spaces").log(logging.text_entry(.Default, "x"))
+        assert code_of(try client.flush()) is .Some(.InvalidArgument)
+        assert code_of(try logger.log_sync(logging.Entry { payload: .Proto("t", []) })) is .Some(.InvalidArgument)
+        let big: str = "x".repeat(1_100_000)
+        assert code_of(try logger.log_sync(logging.text_entry(.Default, big))) is .Some(.InvalidArgument)
+
+        // An unreachable server costs the entries, not the program.
+        let nowhere = logging.Client.new("failing", logging.ClientConfig { credentials: .Some(auth.Credentials.anonymous()), endpoint: .Some("http://127.0.0.1:1"), timeout_ms: 300 })?
+        nowhere.logger("app").log(logging.text_entry(.Default, "x"))
+        assert (try nowhere.flush()) is .Err(_)
+        logging.Client.close(move nowhere)
+    }
+}
+
+test "logs can be listed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        let client = logging_at(address, "admin")?
+        defer logging.Client.close(move client)
+        for id in ["a/1", "b", "c", "d"] { client.logger(id).log(logging.text_entry(.Notice, id)) }
+        client.flush()?
+        assert client.logs()? == ["a/1", "b", "c", "d"]
+        assert texts(client, "logName=\"projects/admin/logs/a%2F1\"")? == ["a/1"]
+        client.delete_log("a/1")?
+        assert client.logs()? == ["b", "c", "d"]
+        assert code_of(try client.delete_log("a/1")) is .Some(.NotFound)
+        assert code_of(try client.delete_log("a b")) is .Some(.InvalidArgument)
+    }
+}
+
+test "sinks can be created, changed, listed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        let client = logging_at(address, "sinks")?
+        defer logging.Client.close(move client)
+        let want = logging.Sink {
+            name: "errors", destination: "storage.googleapis.com/a", filter: "severity>=ERROR", description: "d",
+            exclusions: [logging.Exclusion { name: "most", filter: "sample(insertId, 0.9)", description: "x", disabled: true }],
+        }
+        let made = client.create_sink(want)?
+        assert made.writer_identity.starts_with("serviceAccount:") && made.created is .Some(_) && made.updated is .Some(_)
+        assert made.exclusions == want.exclusions && made.filter == want.filter && made.destination == want.destination && made.description == "d"
+        assert client.sink("errors")? == made
+        assert code_of(try client.create_sink(want)) is .Some(.AlreadyExists)
+        assert client.update_sink("errors", logging.SinkToUpdate {})? == made
+
+        let changed = client.update_sink("errors", logging.SinkToUpdate { filter: .Some(""), disabled: .Some(true), exclusions: .Some([]) })?
+        assert changed.filter == "" && changed.disabled && changed.exclusions.len() == 0
+        assert changed.destination == made.destination && changed.description == "d"
+        for name in ["b", "c", "d"] { let _ = client.create_sink(logging.Sink { name: name.clone(), destination: "storage.googleapis.com/a" })? }
+        let names: Vec<str> = []
+        for s in client.sinks()? { names.push(s.name.clone()) }
+        assert names == ["b", "c", "d", "errors"]
+        client.delete_sink("errors")?
+        assert code_of(try client.sink("errors")) is .Some(.NotFound)
+        assert code_of(try client.delete_sink("errors")) is .Some(.NotFound)
+        assert code_of(try client.sink("a/b")) is .Some(.InvalidArgument) && code_of(try client.sink("")) is .Some(.InvalidArgument)
+    }
+}
+
+test "metrics can be created, changed, listed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        let client = logging_at(address, "metrics")?
+        defer logging.Client.close(move client)
+        let made = client.create_metric(logging.Metric { id: "shop/errors", filter: "severity>=ERROR", description: "d" })?
+        assert made.id == "shop/errors" && made.filter == "severity>=ERROR" && made.created is .Some(_)
+        assert client.metric("shop/errors")? == made
+        assert code_of(try client.create_metric(made)) is .Some(.AlreadyExists)
+        // The server refuses an update that would lose the metric's labels.
+        let changed = client.update_metric("shop/errors", logging.MetricToUpdate { filter: .Some("a"), disabled: .Some(true) })?
+        assert changed.filter == "a" && changed.disabled && changed.description == "d" && changed.created == made.created
+        for id in ["b", "c"] { let _ = client.create_metric(logging.Metric { id: id.clone(), filter: "f" })? }
+        let ids: Vec<str> = []
+        for m in client.metrics()? { ids.push(m.id.clone()) }
+        assert ids == ["b", "c", "shop/errors"]
+        client.delete_metric("shop/errors")?
+        assert code_of(try client.metric("shop/errors")) is .Some(.NotFound)
+        assert code_of(try client.update_metric("shop/errors", logging.MetricToUpdate {})) is .Some(.NotFound)
+        assert code_of(try client.metric("a b")) is .Some(.InvalidArgument)
+    }
+}
+
+priv fn work() needs { std.Log } {
+    std.Log.debug("too small")
+    std.Log.info("plain")
+    std.Log.warn("low", [.Str("disk", "a\"b"), .Int("left", -5), .Uint("size", 7), .Float("part", 0.5), .Bool("ok", false), .Str("message", "mine")])
+    let ctx = std.log.SpanContext.parse_traceparent("00-06796866738c859f2f19b7cfb3214824-000000000000004a-01")
+    std.Log.log(.Error, "db", "lost", [], ctx)
+}
+
+test "std.Log can write to Cloud Logging" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_LOGGING") else { return }
+        let client = logging_at(address, "stdlog")?
+        defer logging.Client.close(move client)
+        let events = client.logger("app").collector()
+        defer logging.Collector.close(move events)
+        provide { std.Log.Null } { provide { logging.StdLog(events, .Info) } { work() } }
+        assert texts(client)?.len() == 0
+        client.flush()?
+        let found = client.entries()
+        let all: Vec<logging.Entry> = []
+        while found.next()? is .Some(e) { all.push(e) }
+        assert all.len() == 3
+        assert all[0].payload == .Text("plain") && all[0].severity is .Info && all[0].trace == ""
+        assert all[1].payload == .Json("{\"disk\":\"a\\\"b\",\"left\":-5,\"message\":\"low\",\"message_\":\"mine\",\"ok\":false,\"part\":0.5,\"size\":7}") && all[1].severity is .Warning
+        assert all[2].payload == .Text("lost") && all[2].severity is .Error && all[2].labels == [("target", "db")]
+        // More than one request holds, from a task of its own, and then more than may wait.
+        provide { std.Log.Null, std.tasks.PoolTasks } { provide { logging.StdLog(events, .Warn) } {
+            scope { let task = fork { for i in 0..2_500 { std.Log.error("$i") } }; task.join() }
+            client.flush()?
+            assert texts(client, "severity>=ERROR")?.len() == 2_501
+            for i in 0..20_001 { std.Log.warn("") }
+            assert code_of(try client.flush()) is .Some(.ResourceExhausted)
+            client.flush()?
+        } }
+        assert all[2].trace == "projects/stdlog/traces/06796866738c859f2f19b7cfb3214824" && all[2].span_id == "000000000000004a" && all[2].trace_sampled
+    }
+}
+
+priv fn resource_with(env: Vec<(str, str)>, metadata: Vec<(str, str)>) -> Option<logging.Resource> needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?), http.Client.Stub(.empty()) } {
+        for m in metadata { http.ClientStubCtrl.add_route(metadata_route(m.0, m.1)) }
+        logging.detect_resource()
+    }
+}
+
+test "the resource a program runs on is found" {
+    provide { std.sys.Host } {
+        let project = ("project/project-id", "p")
+        let place = ("instance/region", "projects/1/regions/europe-west1")
+        let zone = ("instance/zone", "projects/1/zones/europe-west1-b")
+        let id = ("instance/id", "42")
+        assert resource_with([], [])? is .None && resource_with([("K_SERVICE", "s")], [])? is .None && resource_with([], [project.clone()])? is .None
+        assert resource_with([], [project.clone(), zone.clone(), id.clone()])? == .Some(logging.Resource { type: "gce_instance", labels: [("instance_id", "42"), ("project_id", "p"), ("zone", "europe-west1-b")] })
+        assert resource_with([("K_SERVICE", "s"), ("K_REVISION", "r"), ("K_CONFIGURATION", "c")], [project.clone(), place.clone(), id.clone()])? == .Some(logging.Resource {
+            type: "cloud_run_revision", labels: [("configuration_name", "c"), ("location", "europe-west1"), ("project_id", "p"), ("revision_name", "r"), ("service_name", "s")],
+        })
+        assert resource_with([("K_SERVICE", "s"), ("FUNCTION_TARGET", "f"), ("FUNCTION_SIGNATURE_TYPE", "http")], [project.clone(), place.clone()])? == .Some(logging.Resource {
+            type: "cloud_function", labels: [("function_name", "s"), ("project_id", "p"), ("region", "europe-west1")],
+        })
+        assert resource_with([("CLOUD_RUN_JOB", "j")], [project.clone(), place.clone()])? == .Some(logging.Resource { type: "cloud_run_job", labels: [("job_name", "j"), ("location", "europe-west1"), ("project_id", "p")] })
+        assert resource_with([("GAE_SERVICE", "s"), ("GAE_VERSION", "v")], [project.clone(), zone.clone()])? == .Some(logging.Resource {
+            type: "gae_app", labels: [("module_id", "s"), ("project_id", "p"), ("version_id", "v"), ("zone", "europe-west1-b")],
+        })
+        assert resource_with([("HOSTNAME", "pod"), ("NAMESPACE_NAME", "n"), ("CONTAINER_NAME", "c")], [project.clone(), id.clone(), ("instance/attributes/cluster-name", "k"), ("instance/attributes/cluster-location", "europe-west1")])? == .Some(logging.Resource {
+            type: "k8s_container", labels: [("cluster_name", "k"), ("container_name", "c"), ("location", "europe-west1"), ("namespace_name", "n"), ("pod_name", "pod"), ("project_id", "p")],
+        })
+    }
+}

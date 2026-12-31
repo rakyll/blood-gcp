@@ -1,0 +1,567 @@
+/// Instances, which are the servers.
+namespace sql
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InstanceState {
+    /// Something this client does not know.
+    Unknown,
+    /// It is running, or was stopped by its owner; see `stopped`.
+    Runnable,
+    /// Google stopped it, for example over billing.
+    Suspended,
+    PendingDelete,
+    PendingCreate,
+    Maintenance,
+    /// Creating it failed, or something went badly wrong later.
+    Failed,
+    Repairing,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Edition {
+    /// Google picks, by the version and tier.
+    Unspecified,
+    Enterprise,
+    EnterprisePlus,
+    Developer,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SslMode {
+    /// Google picks.
+    Unspecified,
+    /// Passwords and data may cross the network unencrypted.
+    AllowUnencrypted,
+    EncryptedOnly,
+    /// Encrypted, and clients must show a certificate too.
+    ClientCertificateRequired,
+}
+
+/// A server. To create one, `name`, `database_version` and `tier` are enough.
+@derive(std.Eq, std.Show)
+pub struct Instance {
+    /// It cannot be used again for some days after the instance is deleted.
+    pub name: str,
+    /// Such as `POSTGRES_17`, `MYSQL_8_4` or `SQLSERVER_2022_STANDARD`.
+    pub database_version: str = "",
+    /// Such as `europe-west1`. Google picks `us-central1` if empty.
+    pub location: str = "",
+    /// The machine type, such as `db-f1-micro`, or `db-custom-2-7680` for two CPUs and 7680 MB.
+    pub tier: str = "",
+    pub edition: Edition = .Unspecified,
+    /// Keep a copy in a second zone, which takes over if the first one fails. Costs about twice as
+    /// much.
+    pub high_availability: bool = false,
+    /// If zero when creating, Google picks.
+    pub disk_size_gb: i64 = 0,
+    /// Such as `PD_SSD`, `PD_HDD` or `HYPERDISK_BALANCED`. Google picks one if empty.
+    pub disk_type: str = "",
+    /// Make the disk larger when it is nearly full. It never becomes smaller again.
+    pub storage_auto_resize: bool = true,
+    /// Sorted by key when read.
+    pub labels: Vec<(str, str)> = [],
+    /// Settings of the database itself, such as `max_connections`.
+    pub database_flags: Vec<(str, str)> = [],
+    /// Give it an address on the internet. Even so, only `authorized_networks` and Google's own
+    /// connectors get through.
+    pub public_ip: bool = true,
+    pub authorized_networks: Vec<AuthorizedNetwork> = [],
+    /// A network to give it a private address in, such as `projects/P/global/networks/default`. The
+    /// network needs private services access. It cannot be taken away later.
+    pub private_network: str = "",
+    pub ssl_mode: SslMode = .Unspecified,
+    /// Off, unless you turn them on.
+    pub backups: BackupConfiguration = BackupConfiguration {},
+    pub maintenance_window: MaintenanceWindow = MaintenanceWindow {},
+    /// The zone it should be in, such as `europe-west1-b`. Google picks one if empty.
+    pub zone: str = "",
+    /// It cannot be deleted until this is turned off.
+    pub deletion_protection: bool = false,
+    /// It does not run, and only its storage and addresses cost money.
+    pub stopped: bool = false,
+    /// The instance this one is a read-only copy of. When creating one, a version, location or tier
+    /// that is empty is taken from there.
+    pub replica_of: str = "",
+    /// Not settable.
+    pub state: InstanceState = .Unknown,
+    /// Not settable.
+    pub ip_addresses: Vec<IpAddress> = [],
+    /// Not settable. What Google's connectors and Auth Proxy know it by, such as `P:REGION:NAME`.
+    pub connection_name: str = "",
+    /// Not settable. In PEM, for checking that a connection really leads to it.
+    pub server_ca_certificate: str = "",
+    /// Not settable. The account it reads and writes Cloud Storage as.
+    pub service_account: str = "",
+    /// Not settable. Such as `POSTGRES_17_5`.
+    pub installed_version: str = "",
+    /// Not settable. The read-only copies of it.
+    pub replicas: Vec<str> = [],
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuthorizedNetwork {
+    /// Addresses that may connect, such as `203.0.113.0/24`. For anywhere, write `0.0.0.0/0`.
+    pub value: str,
+    /// Your own note.
+    pub name: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct IpAddress {
+    /// `PRIMARY` is the public one to connect to, `PRIVATE` the private one, and `OUTGOING` the one
+    /// its own connections come from.
+    pub type: str,
+    pub address: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BackupConfiguration {
+    /// Make one each day.
+    pub enabled: bool = false,
+    /// When to begin, in UTC, such as `03:00`. Google picks a time if empty.
+    pub start_time: str = "",
+    /// Keep logs too, so that [[Instances.clone_instance]] can go back to any moment. Needs
+    /// `enabled`.
+    pub point_in_time_recovery: bool = false,
+    /// How many to keep. If zero, Google decides.
+    pub retained_backups: i64 = 0,
+}
+
+/// When Google may restart it for updates.
+@derive(Copy, std.Eq, std.Show)
+pub struct MaintenanceWindow {
+    /// From 1 for Monday to 7 for Sunday. Zero means any time.
+    pub day: i64 = 0,
+    /// From 0 to 23, in UTC.
+    pub hour: i64 = 0,
+}
+
+/// What to change; whatever is `.None` stays as it is. Some changes restart the instance.
+@derive(std.Eq, std.Show)
+pub struct InstanceToUpdate {
+    /// A newer major version. This takes the instance offline for a while and cannot be undone.
+    pub database_version: Option<str> = .None,
+    pub tier: Option<str> = .None,
+    pub edition: Option<Edition> = .None,
+    pub high_availability: Option<bool> = .None,
+    /// It can only grow.
+    pub disk_size_gb: Option<i64> = .None,
+    pub storage_auto_resize: Option<bool> = .None,
+    /// Replaces all of them, as do the next two.
+    pub labels: Option<Vec<(str, str)>> = .None,
+    pub database_flags: Option<Vec<(str, str)>> = .None,
+    pub authorized_networks: Option<Vec<AuthorizedNetwork>> = .None,
+    pub public_ip: Option<bool> = .None,
+    pub private_network: Option<str> = .None,
+    pub ssl_mode: Option<SslMode> = .None,
+    pub backups: Option<BackupConfiguration> = .None,
+    pub maintenance_window: Option<MaintenanceWindow> = .None,
+    pub deletion_protection: Option<bool> = .None,
+    /// Stops it, or starts it again.
+    pub stopped: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InstanceList {
+    pub instances: Vec<Instance>,
+    /// Google's warnings, for example that a region could not be reached, so that its instances are
+    /// missing.
+    pub warnings: Vec<str>,
+}
+
+/// What to export, and where to. See [[Instances.export_data]].
+@derive(std.Eq, std.Show)
+pub struct ExportContext {
+    /// Such as `gs://my-bucket/dump.sql.gz`. It is compressed if this ends in `.gz`.
+    pub uri: str,
+    /// If empty, for MySQL, all. PostgreSQL needs exactly one.
+    pub databases: Vec<str> = [],
+    /// Only these tables, if any are given.
+    pub tables: Vec<str> = [],
+    /// Leave out the data.
+    pub schema_only: bool = false,
+    /// Write what this query finds as CSV, instead of everything as SQL.
+    pub csv_query: str = "",
+    /// Let a temporary instance do the work, so that this one is not slowed down. Costs extra.
+    pub offload: bool = false,
+}
+
+/// What to import. See [[Instances.import_data]].
+@derive(std.Eq, std.Show)
+pub struct ImportContext {
+    /// Such as `gs://my-bucket/dump.sql.gz`.
+    pub uri: str,
+    /// Where to. May be empty if the file itself says so.
+    pub database: str = "",
+    /// Read the file as CSV, into this table.
+    pub csv_table: str = "",
+    /// The columns the CSV file has. If empty, all of the table's.
+    pub csv_columns: Vec<str> = [],
+    /// The PostgreSQL user to do it as.
+    pub user: str = "",
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// The project's instances.
+pub struct Instances { priv client: view Client }
+
+pub fn Client.instances(c: Client) -> Instances from { c } { Instances { client: c } }
+
+/// Creates an instance, which often takes ten minutes. `root_password` is for the user `postgres`,
+/// `root` or `sqlserver`. SQL Server needs one.
+pub fn Instances.insert(v: Instances, instance: Instance, root_password: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(instance.name, "instance")?
+    let want = instance.clone()
+    if want.replica_of.len() > 0 && (want.database_version.len() == 0 || want.location.len() == 0 || want.tier.len() == 0) {
+        let primary = v.get(want.replica_of)?
+        if want.database_version.len() == 0 { want.database_version = primary.database_version.clone() }
+        if want.location.len() == 0 { want.location = primary.location.clone() }
+        if want.tier.len() == 0 { want.tier = primary.tier.clone() }
+    }
+    change(v.client, .Post, "projects/${v.client.project}/instances", instance_json(want, root_password)?)?
+}
+
+pub fn Instances.get(v: Instances, name: str) -> Instance needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { instance_from(fetch(v, name)?) }
+
+priv fn fetch(v: Instances, name: str) -> InstanceJson needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    from_json<InstanceJson>(read(v.client, instance_path(v.client, name)?)?)?
+}
+
+/// The instances that match, such as `settings.userLabels.env:prod` or `state:RUNNABLE`, or all.
+pub fn Instances.list(v: Instances, filter: str = "") -> InstanceList needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out = InstanceList { instances: [], warnings: [] }
+    for text in pages(v.client, "projects/${v.client.project}/instances", filter)? {
+        let page = from_json<InstancePage>(text)?
+        for j in page.items { out.instances.push(instance_from(j)) }
+        for w in page.warnings { out.warnings.push(if w.r#region.len() > 0 { "${w.r#region}: ${w.message}" } else { w.message.clone() }) }
+    }
+    out
+}
+
+/// Changes an instance. Fails with `.FailedPrecondition` if someone else changes it at the same
+/// moment.
+pub fn Instances.patch(v: Instances, name: str, update: InstanceToUpdate) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if update == (InstanceToUpdate {}) { fail invalid("there is nothing to change") }
+    let now: InstanceJson = fetch(v, name)?
+    change(v.client, .Patch, instance_path(v.client, name)?, patch_json(update, now)?)?
+}
+
+/// Deletes an instance with everything in it, and usually its backups.
+pub fn Instances.delete(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.client, .Delete, instance_path(v.client, name)?)? }
+
+/// Restarts the database. Connections break.
+pub fn Instances.restart(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "restart")? }
+
+/// Makes an independent copy called `to`. With `at`, it is as `name` was then, which needs
+/// `point_in_time_recovery`; without, as it is now.
+pub fn Instances.clone_instance(v: Instances, name: str, to: str, at: Option<std.time.Timestamp> = .None) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(to, "instance")?
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "destinationInstanceName", to)
+    if at is .Some(t) { auth.internal.put_text(mut f, "pointInTime", std.time.format_rfc3339(t)) }
+    act(v, name, "clone", auth.internal.object([("cloneContext", auth.internal.done(f))]))?
+}
+
+/// Moves a highly available instance to its second zone. Connections break.
+pub fn Instances.failover(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let now: InstanceJson = fetch(v, name)?
+    act(v, name, "failover", auth.internal.object([("failoverContext", auth.internal.object([("settingsVersion", auth.internal.quoted(now.settings.settingsVersion))]))]))?
+}
+
+/// Makes a read-only copy an instance of its own. It gets no more changes from the original.
+pub fn Instances.promote_replica(v: Instances, name: str) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { act(v, name, "promoteReplica")? }
+
+/// Replaces everything in the instance `name` by what a backup holds; see [[Client.backup_runs]].
+/// The backup may be of another instance, `backup_instance`.
+pub fn Instances.restore_backup(v: Instances, name: str, backup_id: i64, backup_instance: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if backup_id <= 0 { fail invalid("a backup's ID is more than zero") }
+    let from: str = if backup_instance.len() > 0 { backup_instance.clone() } else { name.clone() }
+    let context: str = auth.internal.object([("backupRunId", "\"$backup_id\""), ("instanceId", auth.internal.quoted(from)), ("project", auth.internal.quoted(v.client.project))])
+    act(v, name, "restoreBackup", auth.internal.object([("restoreBackupContext", context)]))?
+}
+
+/// Writes data to Cloud Storage. The instance's `service_account` must be allowed to write there.
+pub fn Instances.export_data(v: Instances, name: str, context: ExportContext) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    check_uri(context.uri)?
+    let csv: bool = context.csv_query.len() > 0
+    if csv && (context.schema_only || context.tables.len() > 0) { fail invalid("csv_query cannot be used with tables or schema_only") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "uri", context.uri)
+    auth.internal.put_text(mut f, "fileType", if csv { "CSV" } else { "SQL" })
+    auth.internal.put_texts(mut f, "databases", context.databases)
+    auth.internal.put_flag(mut f, "offload", context.offload)
+    if csv { auth.internal.put(mut f, "csvExportOptions", auth.internal.object([("selectQuery", auth.internal.quoted(context.csv_query))])) }
+    if context.schema_only || context.tables.len() > 0 {
+        let g = auth.internal.fields()
+        auth.internal.put_texts(mut g, "tables", context.tables)
+        auth.internal.put_flag(mut g, "schemaOnly", context.schema_only)
+        auth.internal.put(mut f, "sqlExportOptions", auth.internal.done(g))
+    }
+    act(v, name, "export", auth.internal.object([("exportContext", auth.internal.done(f))]))?
+}
+
+/// Reads data from Cloud Storage. The instance's `service_account` must be allowed to read it. If
+/// it fails, part of the data may have been imported.
+pub fn Instances.import_data(v: Instances, name: str, context: ImportContext) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    check_uri(context.uri)?
+    let csv: bool = context.csv_table.len() > 0
+    if !csv && context.csv_columns.len() > 0 { fail invalid("csv_columns needs csv_table") }
+    if csv && context.database.len() == 0 { fail invalid("importing CSV needs a database") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "uri", context.uri)
+    auth.internal.put_text(mut f, "fileType", if csv { "CSV" } else { "SQL" })
+    auth.internal.put_text(mut f, "database", context.database)
+    auth.internal.put_text(mut f, "importUser", context.user)
+    if csv {
+        let g = auth.internal.fields()
+        auth.internal.put_text(mut g, "table", context.csv_table)
+        auth.internal.put_texts(mut g, "columns", context.csv_columns)
+        auth.internal.put(mut f, "csvImportOptions", auth.internal.done(g))
+    }
+    act(v, name, "import", auth.internal.object([("importContext", auth.internal.done(f))]))?
+}
+
+priv fn act(v: Instances, name: str, verb: str, body: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    change(v.client, .Post, "${instance_path(v.client, name)?}/$verb", body)?
+}
+
+priv fn check_uri(uri: str) fails { grpc.Status } {
+    if !uri.starts_with("gs://") { fail invalid("\"$uri\" is not an address in Cloud Storage, such as gs://my-bucket/dump.sql") }
+}
+
+// ---- JSON --------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct InstancePage { items: Vec<InstanceJson> = [], warnings: Vec<WarningJson> = [] }
+
+@derive(std.Json)
+priv struct WarningJson { message: str = "", r#region: str = "" }
+
+@derive(std.Json)
+priv struct InstanceJson {
+    name: str = "",
+    databaseVersion: str = "",
+    databaseInstalledVersion: str = "",
+    r#region: str = "",
+    state: str = "",
+    settings: SettingsJson = SettingsJson {},
+    masterInstanceName: str = "",
+    replicaNames: Vec<str> = [],
+    ipAddresses: Vec<IpJson> = [],
+    connectionName: str = "",
+    serverCaCert: Option<CertJson> = .None,
+    serviceAccountEmailAddress: str = "",
+    createTime: str = "",
+}
+
+@derive(std.Json)
+priv struct SettingsJson {
+    settingsVersion: str = "",
+    tier: str = "",
+    edition: str = "",
+    availabilityType: str = "",
+    dataDiskSizeGb: str = "",
+    dataDiskType: str = "",
+    storageAutoResize: bool = false,
+    userLabels: std.Map<str, str> = std.Map.new(),
+    databaseFlags: Vec<FlagJson> = [],
+    ipConfiguration: NetworkJson = NetworkJson {},
+    backupConfiguration: BackupJson = BackupJson {},
+    maintenanceWindow: WindowJson = WindowJson {},
+    locationPreference: PlaceJson = PlaceJson {},
+    deletionProtectionEnabled: bool = false,
+    activationPolicy: str = "",
+}
+
+@derive(std.Json)
+priv struct FlagJson { name: str = "", value: str = "" }
+
+@derive(std.Json)
+priv struct NetworkJson { ipv4Enabled: bool = false, privateNetwork: str = "", authorizedNetworks: Vec<FlagJson> = [], sslMode: str = "" }
+
+@derive(std.Json)
+priv struct BackupJson { enabled: bool = false, startTime: str = "", pointInTimeRecoveryEnabled: bool = false, binaryLogEnabled: bool = false, backupRetentionSettings: RetentionJson = RetentionJson {} }
+
+@derive(std.Json)
+priv struct RetentionJson { retainedBackups: i64 = 0 }
+
+@derive(std.Json)
+priv struct WindowJson { day: i64 = 0, hour: i64 = 0 }
+
+@derive(std.Json)
+priv struct PlaceJson { zone: str = "" }
+
+@derive(std.Json)
+priv struct IpJson { type: str = "", ipAddress: str = "" }
+
+@derive(std.Json)
+priv struct CertJson { cert: str = "" }
+
+priv fn instance_json(v: Instance, root_password: str) -> str fails { grpc.Status } {
+    if v.database_version.len() == 0 { fail invalid("the instance needs a database_version, such as POSTGRES_17") }
+    if v.tier.len() == 0 { fail invalid("the instance needs a tier, such as db-custom-1-3840") }
+    let s = auth.internal.fields()
+    auth.internal.put_text(mut s, "tier", v.tier)
+    if v.edition != .Unspecified { auth.internal.put_text(mut s, "edition", edition_text(v.edition)) }
+    auth.internal.put_text(mut s, "availabilityType", availability(v.high_availability))
+    auth.internal.put_large(mut s, "dataDiskSizeGb", v.disk_size_gb)
+    auth.internal.put_text(mut s, "dataDiskType", v.disk_type)
+    auth.internal.put(mut s, "storageAutoResize", "${v.storage_auto_resize}")
+    auth.internal.put_labels(mut s, "userLabels", v.labels)
+    if v.database_flags.len() > 0 { auth.internal.put(mut s, "databaseFlags", flags_json(v.database_flags)) }
+    let n = auth.internal.fields()
+    // Always said, since Google gives a public address unless told not to.
+    auth.internal.put(mut n, "ipv4Enabled", "${v.public_ip}")
+    auth.internal.put_text(mut n, "privateNetwork", v.private_network)
+    if v.authorized_networks.len() > 0 { auth.internal.put(mut n, "authorizedNetworks", networks_json(v.authorized_networks)) }
+    if v.ssl_mode != .Unspecified { auth.internal.put_text(mut n, "sslMode", ssl_text(v.ssl_mode)) }
+    auth.internal.put(mut s, "ipConfiguration", auth.internal.done(n))
+    if v.backups != (BackupConfiguration {}) { auth.internal.put(mut s, "backupConfiguration", backups_json(v.backups, v.database_version)?) }
+    if v.maintenance_window.day != 0 { auth.internal.put(mut s, "maintenanceWindow", window_json(v.maintenance_window)?) }
+    if v.zone.len() > 0 { auth.internal.put(mut s, "locationPreference", auth.internal.object([("zone", auth.internal.quoted(v.zone))])) }
+    auth.internal.put_flag(mut s, "deletionProtectionEnabled", v.deletion_protection)
+    if v.stopped { auth.internal.put_text(mut s, "activationPolicy", "NEVER") }
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "name", v.name)
+    auth.internal.put_text(mut f, "databaseVersion", v.database_version)
+    auth.internal.put_text(mut f, "region", v.location)
+    auth.internal.put_text(mut f, "masterInstanceName", v.replica_of)
+    auth.internal.put_text(mut f, "rootPassword", root_password)
+    auth.internal.put(mut f, "settings", auth.internal.done(s))
+    auth.internal.done(f)
+}
+
+/// Only what changes, and the version of the settings this was decided on.
+priv fn patch_json(u: InstanceToUpdate, now: InstanceJson) -> str fails { grpc.Status } {
+    let s = auth.internal.fields()
+    auth.internal.put_text(mut s, "settingsVersion", now.settings.settingsVersion)
+    if u.tier is .Some(x) { auth.internal.put_text(mut s, "tier", x) }
+    if u.edition is .Some(x) {
+        if x == .Unspecified { fail invalid("name the edition to change to") }
+        auth.internal.put_text(mut s, "edition", edition_text(x))
+    }
+    if u.high_availability is .Some(x) { auth.internal.put_text(mut s, "availabilityType", availability(x)) }
+    if u.disk_size_gb is .Some(x) { auth.internal.put(mut s, "dataDiskSizeGb", "\"$x\"") }
+    if u.storage_auto_resize is .Some(x) { auth.internal.put(mut s, "storageAutoResize", "$x") }
+    if u.labels is .Some(x) {
+        // Those left out would stay, so they are removed by name.
+        let all: Vec<(str, str)> = []
+        for l in x { all.push((l.0.clone(), auth.internal.quoted(l.1))) }
+        for (key, _) in now.settings.userLabels.entries() {
+            let kept: bool = false
+            for l in x { if l.0 == key { kept = true } }
+            if !kept { all.push((key.clone(), "null")) }
+        }
+        auth.internal.put(mut s, "userLabels", auth.internal.object(all.view_of()))
+    }
+    if u.database_flags is .Some(x) { auth.internal.put(mut s, "databaseFlags", flags_json(x)) }
+    let n = auth.internal.fields()
+    if u.public_ip is .Some(x) { auth.internal.put(mut n, "ipv4Enabled", "$x") }
+    if u.private_network is .Some(x) { auth.internal.put_text(mut n, "privateNetwork", x) }
+    if u.authorized_networks is .Some(x) { auth.internal.put(mut n, "authorizedNetworks", networks_json(x)) }
+    if u.ssl_mode is .Some(x) {
+        if x == .Unspecified { fail invalid("name the ssl_mode to change to") }
+        auth.internal.put_text(mut n, "sslMode", ssl_text(x))
+    }
+    let network: str = auth.internal.done(n)
+    if network != "{}" { auth.internal.put(mut s, "ipConfiguration", network) }
+    let version: str = u.database_version ?? now.databaseVersion.clone()
+    if u.backups is .Some(x) { auth.internal.put(mut s, "backupConfiguration", backups_json(x, version)?) }
+    if u.maintenance_window is .Some(x) { auth.internal.put(mut s, "maintenanceWindow", if x.day == 0 { "null" } else { window_json(x)? }) }
+    if u.deletion_protection is .Some(x) { auth.internal.put(mut s, "deletionProtectionEnabled", "$x") }
+    if u.stopped is .Some(x) { auth.internal.put_text(mut s, "activationPolicy", if x { "NEVER" } else { "ALWAYS" }) }
+    let f = auth.internal.fields()
+    if u.database_version is .Some(x) { auth.internal.put_text(mut f, "databaseVersion", x) }
+    auth.internal.put(mut f, "settings", auth.internal.done(s))
+    auth.internal.done(f)
+}
+
+priv fn availability(high: bool) -> str { if high { "REGIONAL" } else { "ZONAL" } }
+
+priv fn flags_json(flags: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for x in flags { out.push(auth.internal.object([("name", auth.internal.quoted(x.0)), ("value", auth.internal.quoted(x.1))])) }
+    auth.internal.array(out.view_of())
+}
+
+priv fn networks_json(networks: Vec<AuthorizedNetwork>) -> str {
+    let out: Vec<str> = []
+    for x in networks {
+        let f = auth.internal.fields()
+        auth.internal.put_text(mut f, "value", x.value)
+        auth.internal.put_text(mut f, "name", x.name)
+        out.push(auth.internal.done(f))
+    }
+    auth.internal.array(out.view_of())
+}
+
+/// MySQL has another name for the logs that [[BackupConfiguration.point_in_time_recovery]] keeps.
+priv fn backups_json(b: BackupConfiguration, version: str) -> str fails { grpc.Status } {
+    if b.point_in_time_recovery && !b.enabled { fail invalid("point_in_time_recovery needs enabled backups") }
+    let f = auth.internal.fields()
+    auth.internal.put(mut f, "enabled", "${b.enabled}")
+    auth.internal.put_text(mut f, "startTime", b.start_time)
+    auth.internal.put(mut f, if version.starts_with("MYSQL") { "binaryLogEnabled" } else { "pointInTimeRecoveryEnabled" }, "${b.point_in_time_recovery}")
+    if b.retained_backups > 0 { auth.internal.put(mut f, "backupRetentionSettings", auth.internal.object([("retentionUnit", "\"COUNT\""), ("retainedBackups", "${b.retained_backups}")])) }
+    auth.internal.done(f)
+}
+
+priv fn window_json(w: MaintenanceWindow) -> str fails { grpc.Status } {
+    if w.day < 1 || w.day > 7 || w.hour < 0 || w.hour > 23 { fail invalid("a maintenance window's day is from 1 to 7 and its hour from 0 to 23") }
+    auth.internal.object([("day", "${w.day}"), ("hour", "${w.hour}")])
+}
+
+priv fn edition_text(e: Edition) -> str {
+    match e { .Unspecified => "EDITION_UNSPECIFIED", .Enterprise => "ENTERPRISE", .EnterprisePlus => "ENTERPRISE_PLUS", .Developer => "DEVELOPER" }
+}
+
+priv fn ssl_text(m: SslMode) -> str {
+    match m { .Unspecified => "SSL_MODE_UNSPECIFIED", .AllowUnencrypted => "ALLOW_UNENCRYPTED_AND_ENCRYPTED", .EncryptedOnly => "ENCRYPTED_ONLY", .ClientCertificateRequired => "TRUSTED_CLIENT_CERTIFICATE_REQUIRED" }
+}
+
+priv fn instance_from(j: InstanceJson) -> Instance {
+    let s = j.settings.clone()
+    let out = Instance {
+        name: j.name.clone(), database_version: j.databaseVersion.clone(), location: j.r#region.clone(), tier: s.tier.clone(),
+        edition: match s.edition { "ENTERPRISE" => .Enterprise, "ENTERPRISE_PLUS" => .EnterprisePlus, "DEVELOPER" => .Developer, _ => .Unspecified },
+        high_availability: s.availabilityType == "REGIONAL", disk_size_gb: auth.internal.number(s.dataDiskSizeGb), disk_type: s.dataDiskType.clone(), storage_auto_resize: s.storageAutoResize,
+        labels: auth.internal.sorted(s.userLabels), public_ip: s.ipConfiguration.ipv4Enabled, private_network: s.ipConfiguration.privateNetwork.clone(),
+        ssl_mode: match s.ipConfiguration.sslMode { "ALLOW_UNENCRYPTED_AND_ENCRYPTED" => .AllowUnencrypted, "ENCRYPTED_ONLY" => .EncryptedOnly, "TRUSTED_CLIENT_CERTIFICATE_REQUIRED" => .ClientCertificateRequired, _ => .Unspecified },
+        backups: BackupConfiguration {
+            enabled: s.backupConfiguration.enabled, start_time: s.backupConfiguration.startTime.clone(), retained_backups: s.backupConfiguration.backupRetentionSettings.retainedBackups,
+            point_in_time_recovery: s.backupConfiguration.pointInTimeRecoveryEnabled || s.backupConfiguration.binaryLogEnabled,
+        },
+        maintenance_window: MaintenanceWindow { day: s.maintenanceWindow.day, hour: s.maintenanceWindow.hour }, zone: s.locationPreference.zone.clone(),
+        deletion_protection: s.deletionProtectionEnabled, stopped: s.activationPolicy == "NEVER",
+        // Google puts the project before it.
+        replica_of: name_of(j.masterInstanceName), state: state_from(j.state), connection_name: j.connectionName.clone(), service_account: j.serviceAccountEmailAddress.clone(),
+        installed_version: j.databaseInstalledVersion.clone(), replicas: j.replicaNames.clone(), created: auth.internal.time_from(j.createTime),
+    }
+    for x in s.databaseFlags { out.database_flags.push((x.name.clone(), x.value.clone())) }
+    for x in s.ipConfiguration.authorizedNetworks { out.authorized_networks.push(AuthorizedNetwork { value: x.value.clone(), name: x.name.clone() }) }
+    for x in j.ipAddresses { out.ip_addresses.push(IpAddress { type: x.type.clone(), address: x.ipAddress.clone() }) }
+    if j.serverCaCert is .Some(c) { out.server_ca_certificate = c.cert.clone() }
+    out
+}
+
+/// What follows the project in `P:NAME`.
+priv fn name_of(text: str) -> str {
+    let parts = text.split(":")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn state_from(s: str) -> InstanceState {
+    match s {
+        "RUNNABLE" => .Runnable,
+        "SUSPENDED" => .Suspended,
+        "PENDING_DELETE" => .PendingDelete,
+        "PENDING_CREATE" => .PendingCreate,
+        "MAINTENANCE" | "ONLINE_MAINTENANCE" => .Maintenance,
+        "FAILED" => .Failed,
+        "REPAIRING" => .Repairing,
+        _ => .Unknown,
+    }
+}

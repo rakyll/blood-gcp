@@ -1,0 +1,1002 @@
+{
+ "tests": [
+  {
+   "name": "invalid - no commit",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAA==",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - no cell key before commit",
+   "reply": "CgJIAQ==",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - no cell key before value",
+   "reply": "Cg8gZDIJdmFsdWUtVkFMSAA=",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - new col family must specify qualifier",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBlMgt2YWx1ZS1WQUxfMUgAChYSAwoBQiBmMgt2YWx1ZS1WQUxfMkgB",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "bare commit implies ts=0",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAAoCSAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "simple row with timestamp",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "missing timestamp, implied ts=0",
+   "reply": "ChsKAlJLEgMKAUEaAwoBQzIJdmFsdWUtVkFMSAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "empty cell value",
+   "reply": "ChAKAlJLEgMKAUEaAwoBQ0gB",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two unsplit cells",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBlMgt2YWx1ZS1WQUxfMUgAChEgZjILdmFsdWUtVkFMXzJIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two qualifiers",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBlMgt2YWx1ZS1WQUxfMUgAChYaAwoBRCBmMgt2YWx1ZS1WQUxfMkgB",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "D",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two families",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBlMgt2YWx1ZS1WQUxfMUgAChsSAwoBQhoDCgFFIGYyC3ZhbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "B",
+     "qual": "E",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "with labels",
+   "reply": "CiQKAlJLEgMKAUEaAwoBQyBlKgNMXzEyC3ZhbHVlLVZBTF8xSAAKFiBmKgNMXzIyC3ZhbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "L_1",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "L_2",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "split cell, bare commit",
+   "reply": "ChcKAlJLEgMKAUEaAwoBQyBkMgF2OApIAAoMMghhbHVlLVZBTEgACgJIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "split cell",
+   "reply": "ChcKAlJLEgMKAUEaAwoBQyBkMgF2OApIAAoMMghhbHVlLVZBTEgB",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "split four ways",
+   "reply": "ChoKAlJLEgMKAUEaAwoBQyBkKgFMMgF2OApIAAoHMgFhOApIAAoHMgFsOApIAAoKMgZ1ZS1WQUxIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "L",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two split cells",
+   "reply": "ChcKAlJLEgMKAUEaAwoBQyBlMgF2OApIAAoOMgphbHVlLVZBTF8xSAAKCSBmMgF2OApIAAoOMgphbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "multi-qualifier splits",
+   "reply": "ChcKAlJLEgMKAUEaAwoBQyBlMgF2OApIAAoOMgphbHVlLVZBTF8xSAAKDhoDCgFEIGYyAXY4CkgACg4yCmFsdWUtVkFMXzJIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "D",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "multi-qualifier multi-split",
+   "reply": "ChcKAlJLEgMKAUEaAwoBQyBlMgF2OApIAAoHMgFhOApIAAoNMglsdWUtVkFMXzFIAAoOGgMKAUQgZjIBdjgKSAAKBzIBYTgKSAAKDTIJbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "D",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "multi-family split",
+   "reply": "ChcKAlJLEgMKAUEaAwoBQyBlMgF2OApIAAoOMgphbHVlLVZBTF8xSAAKExIDCgFCGgMKAUUgZjIBdjgKSAAKDjIKYWx1ZS1WQUxfMkgB",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "B",
+     "qual": "E",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "invalid - no commit between rows",
+   "reply": "Ch8KBFJLXzESAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgACh8KBFJLXzISAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgA",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - no commit after first row",
+   "reply": "Ch8KBFJLXzESAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgACh8KBFJLXzISAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgB",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - last row missing commit",
+   "reply": "Ch8KBFJLXzESAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgBCh8KBFJLXzISAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgA",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - duplicate row key",
+   "reply": "Ch8KBFJLXzESAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgBCh8KBFJLXzESAwoBQhoDCgFEIGQyCXZhbHVlLVZBTEgB",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - new row missing row key",
+   "reply": "Ch8KBFJLXzESAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgBCg8gZDIJdmFsdWUtVkFMSAE=",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "two rows",
+   "reply": "Ch8KBFJLXzESAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgBCh8KBFJLXzISAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgB",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows implicit timestamp",
+   "reply": "Ch0KBFJLXzESAwoBQRoDCgFDMgl2YWx1ZS1WQUxIAQofCgRSS18yEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAQ==",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows empty value",
+   "reply": "ChIKBFJLXzESAwoBQRoDCgFDSAEKHwoEUktfMhIDCgFBGgMKAUMgZDIJdmFsdWUtVkFMSAE=",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows, one with multiple cells",
+   "reply": "CiEKBFJLXzESAwoBQRoDCgFDIGUyC3ZhbHVlLVZBTF8xSAAKESBmMgt2YWx1ZS1WQUxfMkgBCiEKBFJLXzISAwoBQhoDCgFEIGcyC3ZhbHVlLVZBTF8zSAE=",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "B",
+     "qual": "D",
+     "ts": 103,
+     "value": "value-VAL_3",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows, multiple cells",
+   "reply": "CiEKBFJLXzESAwoBQRoDCgFDIGUyC3ZhbHVlLVZBTF8xSAAKFhoDCgFEIGYyC3ZhbHVlLVZBTF8ySAEKIQoEUktfMhIDCgFCGgMKAUUgZzILdmFsdWUtVkFMXzNIAAoWGgMKAUYgaDILdmFsdWUtVkFMXzRIAQ==",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "D",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "B",
+     "qual": "E",
+     "ts": 103,
+     "value": "value-VAL_3",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "B",
+     "qual": "F",
+     "ts": 104,
+     "value": "value-VAL_4",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows, multiple cells, multiple families",
+   "reply": "CiEKBFJLXzESAwoBQRoDCgFDIGUyC3ZhbHVlLVZBTF8xSAAKGxIDCgFCGgMKAUUgZjILdmFsdWUtVkFMXzJIAQohCgRSS18yEgMKAU0aAwoBTyBnMgt2YWx1ZS1WQUxfM0gAChsSAwoBThoDCgFQIGgyC3ZhbHVlLVZBTF80SAE=",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_1",
+     "fm": "B",
+     "qual": "E",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "M",
+     "qual": "O",
+     "ts": 103,
+     "value": "value-VAL_3",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "N",
+     "qual": "P",
+     "ts": 104,
+     "value": "value-VAL_4",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows, four cells, 2 labels",
+   "reply": "CiYKBFJLXzESAwoBQRoDCgFDIGUqA0xfMTILdmFsdWUtVkFMXzFIAAoRIGYyC3ZhbHVlLVZBTF8ySAEKJgoEUktfMhIDCgFCGgMKAUQgZyoDTF8zMgt2YWx1ZS1WQUxfM0gAChEgaDILdmFsdWUtVkFMXzRIAQ==",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 101,
+     "value": "value-VAL_1",
+     "label": "L_1",
+     "error": false
+    },
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 102,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "B",
+     "qual": "D",
+     "ts": 103,
+     "value": "value-VAL_3",
+     "label": "L_3",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "B",
+     "qual": "D",
+     "ts": 104,
+     "value": "value-VAL_4",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two rows with splits, same timestamp",
+   "reply": "ChkKBFJLXzESAwoBQRoDCgFDIGQyAXY4CkgACg4yCmFsdWUtVkFMXzFIAQoZCgRSS18yEgMKAUEaAwoBQyBkMgF2OApIAAoOMgphbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK_2",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "invalid - bare reset",
+   "reply": "CgJAAQ==",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - bad reset, no commit",
+   "reply": "CgJAAQodCgJSSxIDCgFBGgMKAUMgZDIJdmFsdWUtVkFMSAA=",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - missing key after reset",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAAoCQAEKDyBkMgl2YWx1ZS1WQUxIAQ==",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "no data after reset",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAAoCQAE=",
+   "results": []
+  },
+  {
+   "name": "simple reset",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAAoCQAEKHQoCUksSAwoBQRoDCgFDIGQyCXZhbHVlLVZBTEgB",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset to new val",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBkMgt2YWx1ZS1WQUxfMUgACgJAAQofCgJSSxIDCgFBGgMKAUMgZDILdmFsdWUtVkFMXzJIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset to new qual",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBkMgt2YWx1ZS1WQUxfMUgACgJAAQofCgJSSxIDCgFBGgMKAUQgZDILdmFsdWUtVkFMXzFIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "D",
+     "ts": 100,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset with splits",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBkMgt2YWx1ZS1WQUxfMUgAChEgZjILdmFsdWUtVkFMXzJIAAoCQAEKHwoCUksSAwoBQRoDCgFDIGQyC3ZhbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset two cells",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBkMgt2YWx1ZS1WQUxfMUgACgJAAQofCgJSSxIDCgFBGgMKAUMgZDILdmFsdWUtVkFMXzJIAAoRIGcyC3ZhbHVlLVZBTF8zSAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 103,
+     "value": "value-VAL_3",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "two resets",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBkMgt2YWx1ZS1WQUxfMUgACgJAAQofCgJSSxIDCgFBGgMKAUMgZDILdmFsdWUtVkFMXzJIAAoCQAEKHwoCUksSAwoBQRoDCgFDIGQyC3ZhbHVlLVZBTF8zSAE=",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_3",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset then two cells",
+   "reply": "Ch8KAlJLEgMKAUEaAwoBQyBkMgt2YWx1ZS1WQUxfMUgACgJAAQofCgJSSxIDCgFCGgMKAUMgZDILdmFsdWUtVkFMXzJIAAoWGgMKAUQgZzILdmFsdWUtVkFMXzNIAQ==",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "B",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "B",
+     "qual": "D",
+     "ts": 103,
+     "value": "value-VAL_3",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset to new row",
+   "reply": "CiEKBFJLXzESAwoBQRoDCgFDIGQyC3ZhbHVlLVZBTF8xSAAKAkABCiEKBFJLXzISAwoBQRoDCgFDIGQyC3ZhbHVlLVZBTF8ySAE=",
+   "results": [
+    {
+     "rk": "RK_2",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_2",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "reset in between chunks",
+   "reply": "ChoKAlJLEgMKAUEaAwoBQyBkKgFMMgF2OApIAAoHMgFhOApIAAoCQAEKIQoEUktfMRIDCgFBGgMKAUMgZDILdmFsdWUtVkFMXzFIAQ==",
+   "results": [
+    {
+     "rk": "RK_1",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL_1",
+     "label": "",
+     "error": false
+    }
+   ]
+  },
+  {
+   "name": "invalid - reset with chunk",
+   "reply": "ChoKAlJLEgMKAUEaAwoBQyBkKgFMMgF2OApIAAoHMgFhOApAAQ==",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "invalid - commit with chunk",
+   "reply": "ChoKAlJLEgMKAUEaAwoBQyBkKgFMMgF2OApIAAoHMgFhOApIAQ==",
+   "results": [
+    {
+     "rk": "",
+     "fm": "",
+     "qual": "",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": true
+    }
+   ]
+  },
+  {
+   "name": "empty cell chunk",
+   "reply": "Ch0KAlJLEgMKAUEaAwoBQyBkMgl2YWx1ZS1WQUxIAAoCSAAKAkgB",
+   "results": [
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 100,
+     "value": "value-VAL",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": false
+    },
+    {
+     "rk": "RK",
+     "fm": "A",
+     "qual": "C",
+     "ts": 0,
+     "value": "",
+     "label": "",
+     "error": false
+    }
+   ]
+  }
+ ]
+}

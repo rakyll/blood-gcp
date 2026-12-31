@@ -1,0 +1,322 @@
+/// Transactions that read and write.
+namespace spanner
+
+/// Settings for [[Client.read_write_transaction_with_options]].
+@derive(std.Eq, std.Show)
+pub struct TransactionOptions {
+    /// Labels the transaction in Spanner's statistics tables.
+    pub transaction_tag: str = "",
+    /// Of the commit. `High` unless set.
+    pub commit_priority: Option<Priority> = .None,
+    /// The database's default unless set.
+    pub isolation_level: Option<IsolationLevel> = .None,
+    /// Takes locks only on commit, which then fails if anything read has changed; the
+    /// transaction is then run again.
+    pub optimistic: bool = false,
+    /// Fills in [[CommitResponse]] `mutation_count`.
+    pub return_commit_stats: bool = false,
+    /// How long to keep running a transaction again. Zero means no limit.
+    pub timeout_ms: u64 = 600_000,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum IsolationLevel {
+    Serializable,
+    /// Reads see one moment and take no locks, but what they saw may change before the commit.
+    RepeatableRead,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommitResponse {
+    pub commit_ts: Option<std.time.Timestamp> = .None,
+    /// Values changed, index entries included. Only if asked for.
+    pub mutation_count: Option<i64> = .None,
+}
+
+/// A transaction in progress. Given to the function passed to [[Client.read_write_transaction]],
+/// and useless once that returns.
+pub struct ReadWriteTransaction { priv client: view Client, priv key: u64, priv tag: str }
+
+/// What a running transaction has done so far.
+priv struct TxState {
+    key: u64,
+    options: TransactionOptions,
+    /// Both empty until the first call.
+    session: str = "",
+    id: Vec<u8> = [],
+    /// The attempt before this one, which keeps its place in the queue for locks.
+    previous: Vec<u8>,
+    /// Google asks for the latest of these on commit.
+    token: Option<googleapis.spanner.v1.MultiplexedSessionPrecommitToken> = .None,
+    seqno: i64 = 0,
+    writes: Vec<googleapis.spanner.v1.Mutation> = [],
+    streams: Vec<auth.internal.Stream> = [],
+    /// Whether the server, rather than the caller, gave up on it.
+    aborted: bool = false,
+}
+
+/// Runs `f` as one transaction. Everything it does takes effect together, or not at all.
+///
+/// ```blood
+/// client.read_write_transaction { tx => try {
+///     let row = tx.read_row("Accounts", [.String("alice")], ["Balance"])?
+///     tx.buffer_write([..])?
+/// } }?
+/// ```
+///
+/// If `f` fails, nothing is changed and the error is passed on. If Spanner aborts the
+/// transaction because it conflicts with another, `f` is run again, so it must have no other
+/// effects that matter, and must pass on the errors it gets from `tx`.
+pub fn Client.read_write_transaction(c: Client, f: (ReadWriteTransaction) -> Result<(), grpc.Status> from { f }) -> CommitResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    c.read_write_transaction_with_options(TransactionOptions {}, f)?
+}
+
+pub fn Client.read_write_transaction_with_options(c: Client, options: TransactionOptions, f: (ReadWriteTransaction) -> Result<(), grpc.Status> from { f }) -> CommitResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(options.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    let previous: Vec<u8> = []
+    loop {
+        let key: u64 = tx_open(c, options, previous.view_of())
+        let result: Result<CommitResponse, grpc.Status> = match f(ReadWriteTransaction { client: c, key, tag: options.transaction_tag.clone() }) {
+            .Ok(_) => try commit(c, key),
+            .Err(err) => .Err(err),
+        }
+        let left: TxState = tx_close(c, key)?
+        match result {
+            .Ok(done) => return done,
+            .Err(err) => {
+                let again: bool = err.code is .Aborted || session_lost(err)
+                if left.aborted { previous = left.id.clone() } else {
+                    // Harmless if the commit has already failed.
+                    previous = []
+                    roll_back(c, left)
+                }
+                if session_lost(err) {
+                    forget_session(c)
+                    previous = []
+                }
+                if !again || !backoff.pause(deadline) { fail err }
+            },
+        }
+    }
+}
+
+/// Rows with these keys, in order of key. They stay locked until the transaction ends. Does not
+/// see changes made by [[ReadWriteTransaction.buffer_write]].
+pub fn ReadWriteTransaction.read(t: ReadWriteTransaction, table: str, keys: KeySet, columns: [str], options: ReadOptions = ReadOptions {}) -> RowIterator {
+    RowIterator { client: t.client, tx: .Some(t.key), ask: .Read(read_request(table, keys, columns, options, t.tag)) }
+}
+
+/// One row, or `.None` if it does not exist.
+pub fn ReadWriteTransaction.read_row(t: ReadWriteTransaction, table: str, key_parts: [Value], columns: [str], options: ReadOptions = ReadOptions {}) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let rows = t.read(table, key(key_parts), columns, options)
+    only_row(mut rows)?
+}
+
+/// Runs a query, or a change with a `THEN RETURN` clause. Errors in it show on the first `next`.
+pub fn ReadWriteTransaction.query(t: ReadWriteTransaction, statement: Statement, options: QueryOptions = QueryOptions {}) -> RowIterator
+    fails { grpc.Status } {
+    let request = sql_request(statement, options, t.tag)?
+    request.seqno = tx_seqno(t.client, t.key)?
+    RowIterator { client: t.client, tx: .Some(t.key), ask: .Sql(request) }
+}
+
+/// Runs an `INSERT`, `UPDATE` or `DELETE` and returns how many rows it changed. Later reads and
+/// queries in the transaction see its effect.
+pub fn ReadWriteTransaction.update(t: ReadWriteTransaction, statement: Statement, options: QueryOptions = QueryOptions {}) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = t.client
+    let request = sql_request(statement, options, t.tag)?
+    request.seqno = tx_seqno(c, t.key)?
+    try {
+        let deadline: u64 = auth.internal.deadline_after(c.query_timeout_ms)
+        let begun = tx_begin(c, t.key, .None, deadline)?
+        request.session = begun.0.clone()
+        request.transaction = selector(.Id(begun.1.clone()))
+        let bytes: Vec<u8> = session_call(c, "ExecuteSql", request.encode().view_of(), begun.0, true, deadline)?
+        let reply = decoded(try googleapis.spanner.v1.ResultSet.decode(bytes.view_of(), wire_limits()))?
+        tx_token(c, t.key, reply.precommit_token)
+        row_count(reply.stats)?
+    } catch { err => { tx_failed(c, t.key, err); fail err } }
+}
+
+/// Runs several changes in order, in one request, and returns how many rows each changed. If one
+/// fails, those after it are not run, and the error says which it was.
+pub fn ReadWriteTransaction.batch_update(t: ReadWriteTransaction, statements: [Statement], options: QueryOptions = QueryOptions {}) -> Vec<i64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = t.client
+    if statements.len() == 0 { return [] }
+    let request = googleapis.spanner.v1.ExecuteBatchDmlRequest {
+        seqno: tx_seqno(c, t.key)?,
+        request_options: request_options(options.priority, options.request_tag, t.tag),
+    }
+    for s in statements {
+        let one = googleapis.spanner.v1.ExecuteBatchDmlRequest_Statement { sql: s.sql.clone(), params: params_to_proto(s.params.view_of()) }
+        for (name, value) in s.params {
+            if type_of(value) is .Some(kind) { one.param_types.push(googleapis.spanner.v1.ExecuteBatchDmlRequest_Statement_ParamTypesEntry { key: name.clone(), value: .Some(kind.clone()) }) }
+        }
+        request.statements.push(one)
+    }
+    try {
+        let deadline: u64 = auth.internal.deadline_after(c.query_timeout_ms)
+        let begun = tx_begin(c, t.key, .None, deadline)?
+        request.session = begun.0.clone()
+        request.transaction = selector(.Id(begun.1.clone()))
+        let bytes: Vec<u8> = session_call(c, "ExecuteBatchDml", request.encode().view_of(), begun.0, true, deadline)?
+        let reply = decoded(try googleapis.spanner.v1.ExecuteBatchDmlResponse.decode(bytes.view_of(), wire_limits()))?
+        tx_token(c, t.key, reply.precommit_token)
+        let counts: Vec<i64> = []
+        for r in reply.result_sets { counts.push(row_count(r.stats)?) }
+        if reply.status is .Some(s) && s.code != 0 {
+            fail grpc.Status.new(grpc.Code.from_u8(s.code.to_u8()) ?? .Unknown, "statement ${counts.len()}, counting from 0: ${s.message}")
+        }
+        if counts.len() != statements.len() { fail bad_reply("${counts.len()} results for ${statements.len()} statements") }
+        counts
+    } catch { err => { tx_failed(c, t.key, err); fail err } }
+}
+
+/// Adds changes to be made when the transaction commits. Nothing in the transaction sees them.
+pub fn ReadWriteTransaction.buffer_write(t: ReadWriteTransaction, mutations: [Mutation]) fails { grpc.Status } {
+    let key: u64 = t.key
+    t.client.state.with { mut s =>
+        let i: u64 = tx_index(s.txs.view_of(), key)?
+        for m in mutations { s.txs[i].writes.push(m.pb.clone()) }
+    }
+}
+
+// ---- Bookkeeping -------------------------------------------------------------------------
+
+priv fn tx_index(txs: [TxState], key: u64) -> u64 fails { grpc.Status } {
+    for i in 0..txs.len() { if txs[i].key == key { return i } }
+    fail grpc.Status.failed_precondition("this transaction is over")
+}
+
+priv fn tx_open(c: Client, options: TransactionOptions, previous: [u8]) -> u64 {
+    c.state.with { mut s =>
+        s.next_tx += 1
+        s.txs.push(TxState { key: s.next_tx, options: options.clone(), previous: previous.to_vec() })
+        s.next_tx
+    }
+}
+
+/// Forgets a transaction, ending any results still being read.
+priv fn tx_close(c: Client, key: u64) -> TxState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    c.state.with { mut s =>
+        let i: u64 = tx_index(s.txs.view_of(), key)?
+        let t: TxState = s.txs.try_remove(i) ?? fail bad_reply("no transaction")
+        for stream in t.streams { s.conn.finish(stream) }
+        t
+    }
+}
+
+priv fn tx_seqno(c: Client, key: u64) -> i64 fails { grpc.Status } {
+    c.state.with { mut s =>
+        let i: u64 = tx_index(s.txs.view_of(), key)?
+        s.txs[i].seqno += 1
+        s.txs[i].seqno
+    }
+}
+
+priv fn tx_stream(c: Client, key: u64, stream: auth.internal.Stream) {
+    c.state.with { mut s => for i in 0..s.txs.len() { if s.txs[i].key == key { s.txs[i].streams.push(stream) } } }
+}
+
+priv fn tx_failed(c: Client, key: u64, err: grpc.Status) {
+    if !(err.code is .Aborted) { return }
+    c.state.with { mut s => for i in 0..s.txs.len() { if s.txs[i].key == key { s.txs[i].aborted = true } } }
+}
+
+/// Keeps the newest token.
+priv fn tx_token(c: Client, key: u64, token: Option<googleapis.spanner.v1.MultiplexedSessionPrecommitToken>) {
+    let .Some(new) = token else { return }
+    c.state.with { mut s =>
+        for i in 0..s.txs.len() {
+            if s.txs[i].key != key { continue }
+            let newer: bool = if s.txs[i].token is .Some(old) { new.seq_num > old.seq_num } else { true }
+            if newer { s.txs[i].token = .Some(new.clone()) }
+        }
+    }
+}
+
+/// Starts the transaction on the server if that has not been done yet, and returns its session
+/// and id. `mutation` is needed when it only writes.
+priv fn tx_begin(c: Client, key: u64, mutation: Option<googleapis.spanner.v1.Mutation>, deadline: u64) -> (str, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let now: TxState = c.state.with { mut s => s.txs[tx_index(s.txs.view_of(), key)?].clone() }
+    if now.aborted { fail grpc.Status.new(.Aborted, "this transaction was aborted; pass its error on so that it is run again") }
+    if now.id.len() > 0 { return (now.session.clone(), now.id.clone()) }
+    let mode = googleapis.spanner.v1.TransactionOptions_ReadWrite { multiplexed_session_previous_transaction_id: now.previous.clone() }
+    if now.options.optimistic { mode.read_lock_mode = .Optimistic }
+    let options = googleapis.spanner.v1.TransactionOptions { mode: .Some(.ReadWrite(mode)) }
+    if now.options.isolation_level is .Some(level) { options.isolation_level = if level is .Serializable { .Serializable } else { .RepeatableRead } }
+    let session: str = session_name(c, deadline)?
+    let begun = begin(c, session, options, mutation, now.options.transaction_tag, deadline)?
+    let id: Vec<u8> = begun.id.clone()
+    c.state.with { mut s =>
+        let i: u64 = tx_index(s.txs.view_of(), key)?
+        s.txs[i].session = session.clone()
+        s.txs[i].id = id.clone()
+    }
+    tx_token(c, key, begun.precommit_token)
+    (session, id)
+}
+
+priv fn commit(c: Client, key: u64) -> CommitResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(c.timeout_ms)
+    let before: TxState = c.state.with { mut s => s.txs[tx_index(s.txs.view_of(), key)?].clone() }
+    try {
+        let begun = tx_begin(c, key, sample(before.writes.view_of()), deadline)?
+        let options = before.options.clone()
+        let request = googleapis.spanner.v1.CommitRequest {
+            session: begun.0.clone(),
+            transaction: .Some(.TransactionId(begun.1.clone())),
+            mutations: before.writes.clone(),
+            return_commit_stats: options.return_commit_stats,
+            request_options: request_options(options.commit_priority, "", options.transaction_tag),
+        }
+        loop {
+            request.precommit_token = c.state.with { mut s => s.txs[tx_index(s.txs.view_of(), key)?].token.clone() }
+            let bytes: Vec<u8> = session_call(c, "Commit", request.encode().view_of(), begun.0, true, deadline)?
+            let reply = decoded(try googleapis.spanner.v1.CommitResponse.decode(bytes.view_of(), wire_limits()))?
+            if reply.MultiplexedSessionRetry is .Some(.PrecommitToken(token)) {
+                // Not committed yet. Google wants this token first, and has kept the mutations.
+                tx_token(c, key, .Some(token.clone()))
+                request.mutations = []
+                continue
+            }
+            let done = CommitResponse { commit_ts: time_from_proto(reply.commit_timestamp) }
+            if reply.commit_stats is .Some(stats) { done.mutation_count = .Some(stats.mutation_count) }
+            break done
+        }
+    } catch { err => { tx_failed(c, key, err); fail err } }
+}
+
+/// One of the mutations, by which the server decides where to run a transaction that only
+/// writes. An insert may lack a key the server is to generate, so anything else is better.
+priv fn sample(writes: [googleapis.spanner.v1.Mutation]) -> Option<googleapis.spanner.v1.Mutation> {
+    if writes.len() == 0 { return .None }
+    for w in writes { if !(w.operation is .Some(.Insert(_))) { return .Some(w.clone()) } }
+    .Some(writes[0].clone())
+}
+
+/// Releases the locks of a transaction that will not be committed. If this fails, the server
+/// does so by itself before long.
+priv fn roll_back(c: Client, t: TxState)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    if t.id.len() == 0 { return }
+    let request = googleapis.spanner.v1.RollbackRequest { session: t.session.clone(), transaction_id: t.id.clone() }
+    try {
+        let _ = session_call(c, "Rollback", request.encode().view_of(), t.session, true, auth.internal.deadline_after(10_000))?
+    } catch { _ => () }
+}

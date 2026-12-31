@@ -1,0 +1,66 @@
+/// Waiting for changes to finish.
+namespace memorystore
+
+/// A change Memorystore is carrying out. Everything that changes something returns one at once, long
+/// before it is done. Call [[Operation.wait]] to wait, and to learn whether it worked.
+pub struct Operation {
+    priv client: view Client,
+    /// How it stood when it was started.
+    priv first: googleapis.longrunning.Operation,
+}
+
+/// An operation that was started earlier, perhaps by another program, by its [[Operation.name]].
+pub fn Client.operation(c: Client, name: str) -> Operation from { c } {
+    Operation { client: c, first: googleapis.longrunning.Operation { name: name.clone() } }
+}
+
+/// Such as `projects/P/locations/L/operations/O`.
+pub fn Operation.name(op: Operation) -> str { op.first.name.clone() }
+
+/// Asks whether it is done, without waiting. Fails if it did.
+pub fn Operation.poll(op: Operation) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if finished(op.first)? { return true }
+    let request = googleapis.longrunning.GetOperationRequest { name: op.first.name.clone() }
+    let bytes: Vec<u8> = call(op.client, "/google.longrunning.Operations/GetOperation", request.encode().view_of(), "name", op.first.name, true)?
+    finished(decoded(try googleapis.longrunning.Operation.decode(bytes.view_of(), wire_limits()))?)?
+}
+
+/// Waits until it is done. Fails if it did.
+pub fn Operation.wait(op: Operation)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(op.client.operation_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    while !op.poll()? {
+        if !backoff.pause(deadline) { fail grpc.Status.deadline_exceeded("operation ${op.first.name} is still running") }
+    }
+}
+
+/// Asks Memorystore to stop it, and does not wait for that. It may finish all the same.
+pub fn Operation.cancel(op: Operation)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.longrunning.CancelOperationRequest { name: op.first.name.clone() }
+    let _ = call(op.client, "/google.longrunning.Operations/CancelOperation", request.encode().view_of(), "name", op.first.name, true)?
+}
+
+priv fn finished(op: googleapis.longrunning.Operation) -> bool fails { grpc.Status } {
+    if !op.done { return false }
+    if op.result is .Some(.Error(s)) {
+        let code: grpc.Code = if s.code > 0 && s.code < 17 { grpc.Code.from_u8(s.code.to_u8()) ?? .Unknown } else { .Unknown }
+        fail grpc.Status.new(code, s.message)
+    }
+    true
+}
+
+/// Starts a change.
+priv fn change(c: Client, method: str, request: [u8], key: str, name: str, idempotent: bool = true) -> Operation from { c }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let bytes: Vec<u8> = call(c, "$SERVICE$method", request, key, name, idempotent)?
+    let first = decoded(try googleapis.longrunning.Operation.decode(bytes.view_of(), wire_limits()))?
+    if first.name.len() == 0 && !first.done { fail bad_reply("an operation without a name") }
+    Operation { client: c, first }
+}

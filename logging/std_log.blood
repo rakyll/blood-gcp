@@ -1,0 +1,62 @@
+/// Blood's own logging, sent to Cloud Logging.
+namespace logging
+
+/// Collects what is logged through `std.Log`, if it is at least as serious as `min`, for a
+/// logger. So code that uses `std.Log`, libraries included, needs no change.
+///
+/// ```blood
+/// let events = client.logger("my-log").collector()
+/// defer logging.Collector.close(move events)
+/// provide { std.Log.Null } {
+///     provide { logging.StdLog(events, .Info) } { std.Log.info("ready", [.Int("port", 8_080)]) }
+/// }
+/// client.flush()?
+/// ```
+///
+/// Works from any task, and never waits for Google. Call [[Client.flush]] now and then, such as
+/// after each piece of work, to send what was collected.
+///
+/// Wraps another layer, here `std.Log.Null`, and passes everything on to it. An event with fields
+/// becomes a JSON object with the text as `message`; one with a target gets the label `target`.
+/// An event given a span carries its trace, but spans themselves are not logged.
+pub layer StdLog(events: Collector, min: std.log.Level): std.Log needs { std.Log, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level >= min || std.Log.enabled(level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level >= min { collect(events, event_entry(events.to.project, level, target, ctx, msg, fields)) }
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    ..
+}
+
+priv fn event_entry(project: str, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) -> Entry {
+    let severity: Severity = match level { .Trace | .Debug => .Debug, .Info => .Info, .Warn => .Warning, .Error => .Error }
+    let out = text_entry(severity, msg)
+    if fields.len() > 0 {
+        let json: str = "{"
+        for f in fields {
+            let (name, value): (str, str) = match f {
+                .Str(k, x) => (k.to_owned(), std.json.encode(x.to_owned())),
+                .Int(k, x) => (k.to_owned(), "$x"),
+                .Uint(k, x) => (k.to_owned(), "$x"),
+                .Float(k, x) => (k.to_owned(), std.json.encode(x)),
+                .Bool(k, x) => (k.to_owned(), "$x"),
+            }
+            // The text goes by this name.
+            json.push(std.json.encode(if name == "message" { "message_" } else { name }))
+            json.push(":")
+            json.push(value)
+            json.push(",")
+        }
+        json.push("\"message\":")
+        json.push(std.json.encode(msg))
+        json.push("}")
+        out.payload = .Json(json)
+    }
+    if target.len() > 0 { out.labels.push(("target", target.clone())) }
+    if ctx is .Some(c) {
+        out.trace = "projects/$project/traces/${c.trace_id.to_hex()}"
+        out.span_id = c.span_id.to_hex()
+        out.trace_sampled = c.is_sampled()
+    }
+    out
+}

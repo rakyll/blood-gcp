@@ -1,0 +1,136 @@
+/// Sinks, which copy entries elsewhere as they arrive.
+namespace logging
+
+/// Copies the entries that match to Cloud Storage, BigQuery, Pub/Sub, or a log bucket.
+@derive(std.Eq, std.Show)
+pub struct Sink {
+    /// Letters, digits and `_ - .`, up to 100.
+    pub name: str,
+    /// One of
+    /// `storage.googleapis.com/BUCKET`,
+    /// `bigquery.googleapis.com/projects/P/datasets/D`,
+    /// `pubsub.googleapis.com/projects/P/topics/T` and
+    /// `logging.googleapis.com/projects/P/locations/L/buckets/B`.
+    pub destination: str,
+    /// Which entries to copy, such as `severity>=ERROR`. If empty, all of them.
+    pub filter: str = "",
+    pub description: str = "",
+    /// It copies nothing.
+    pub disabled: bool = false,
+    /// Entries to leave out although the filter lets them through.
+    pub exclusions: Vec<Exclusion> = [],
+    /// Not settable. The account that writes the copies. It needs permission to write to the
+    /// destination, which has to be given to it after the sink is made; until then nothing arrives.
+    pub writer_identity: str = "",
+    /// Not settable.
+    pub created: Option<std.time.Timestamp> = .None,
+    /// Not settable.
+    pub updated: Option<std.time.Timestamp> = .None,
+}
+
+/// Entries a sink leaves out.
+@derive(std.Eq, std.Show)
+pub struct Exclusion {
+    /// Letters, digits and `_ - .`, up to 100.
+    pub name: str,
+    /// Which entries. `sample(insertId, 0.9)` matches nine in ten.
+    pub filter: str,
+    pub description: str = "",
+    /// It leaves out nothing.
+    pub disabled: bool = false,
+}
+
+/// Changes for [[Client.update_sink]]. Anything left as `.None` stays as it is.
+@derive(std.Eq, std.Show)
+pub struct SinkToUpdate {
+    pub destination: Option<str> = .None,
+    pub filter: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub disabled: Option<bool> = .None,
+    /// Replaces them all.
+    pub exclusions: Option<Vec<Exclusion>> = .None,
+}
+
+/// Creates a sink and returns it with its `writer_identity`, an account of its own. After an
+/// `.Unavailable` error it may or may not exist.
+pub fn Client.create_sink(c: Client, sink: Sink) -> Sink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let _ = item_path(c.project, "sinks", sink.name)?
+    let parent: str = "projects/${c.project}"
+    let pb = googleapis.logging.v2.LogSink { name: sink.name.clone(), destination: sink.destination.clone(), filter: sink.filter.clone(), description: sink.description.clone(), disabled: sink.disabled, exclusions: exclusions_to_proto(sink.exclusions) }
+    let request = googleapis.logging.v2.CreateSinkRequest { parent: parent.clone(), sink: .Some(pb), unique_writer_identity: true }
+    sink_from_bytes(call(c, "${CONFIG}CreateSink", request.encode().view_of(), routing("parent", parent), false)?)?
+}
+
+pub fn Client.sink(c: Client, name: str) -> Sink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = item_path(c.project, "sinks", name)?
+    let request = googleapis.logging.v2.GetSinkRequest { sink_name: path.clone() }
+    sink_from_bytes(call(c, "${CONFIG}GetSink", request.encode().view_of(), routing("sink_name", path), true)?)?
+}
+
+/// Changes some settings of a sink and returns them all. With a new destination, its
+/// `writer_identity` needs permission there.
+pub fn Client.update_sink(c: Client, name: str, changes: SinkToUpdate) -> Sink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = item_path(c.project, "sinks", name)?
+    let pb = googleapis.logging.v2.LogSink { name: name.clone() }
+    let mask = googleapis.protobuf.FieldMask {}
+    if changes.destination is .Some(x) { pb.destination = x.clone(); mask.paths.push("destination") }
+    if changes.filter is .Some(x) { pb.filter = x.clone(); mask.paths.push("filter") }
+    if changes.description is .Some(x) { pb.description = x.clone(); mask.paths.push("description") }
+    if changes.disabled is .Some(x) { pb.disabled = x; mask.paths.push("disabled") }
+    if changes.exclusions is .Some(x) { pb.exclusions = exclusions_to_proto(x); mask.paths.push("exclusions") }
+    // Google takes an empty mask to mean some of the fields, not none.
+    if mask.paths.len() == 0 { return c.sink(name)? }
+    let request = googleapis.logging.v2.UpdateSinkRequest { sink_name: path.clone(), sink: .Some(pb), unique_writer_identity: true, update_mask: .Some(mask) }
+    sink_from_bytes(call(c, "${CONFIG}UpdateSink", request.encode().view_of(), routing("sink_name", path), true)?)?
+}
+
+/// Deletes a sink. What it has copied stays.
+pub fn Client.delete_sink(c: Client, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let path: str = item_path(c.project, "sinks", name)?
+    let request = googleapis.logging.v2.DeleteSinkRequest { sink_name: path.clone() }
+    let _ = call(c, "${CONFIG}DeleteSink", request.encode().view_of(), routing("sink_name", path), false)?
+}
+
+/// The project's sinks, among them the `_Default` and `_Required` that Google makes.
+pub fn Client.sinks(c: Client) -> Vec<Sink>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<Sink> = []
+    let parent: str = "projects/${c.project}"
+    let token: str = ""
+    loop {
+        let request = googleapis.logging.v2.ListSinksRequest { parent: parent.clone(), page_token: token.clone(), page_size: 1_000 }
+        let bytes: Vec<u8> = call(c, "${CONFIG}ListSinks", request.encode().view_of(), routing("parent", parent), true)?
+        let reply = decoded(try googleapis.logging.v2.ListSinksResponse.decode(bytes.view_of(), wire_limits()))?
+        for pb in reply.sinks { out.push(sink_from_proto(pb)) }
+        if reply.next_page_token.len() == 0 { return out }
+        token = reply.next_page_token.clone()
+    }
+}
+
+priv fn sink_from_bytes(bytes: Vec<u8>) -> Sink fails { grpc.Status } {
+    sink_from_proto(decoded(try googleapis.logging.v2.LogSink.decode(bytes.view_of(), wire_limits()))?)
+}
+
+priv fn sink_from_proto(pb: googleapis.logging.v2.LogSink) -> Sink {
+    let exclusions: Vec<Exclusion> = []
+    for x in pb.exclusions { exclusions.push(Exclusion { name: x.name.clone(), filter: x.filter.clone(), description: x.description.clone(), disabled: x.disabled }) }
+    Sink {
+        name: pb.name.clone(), destination: pb.destination.clone(), filter: pb.filter.clone(), description: pb.description.clone(), disabled: pb.disabled, exclusions,
+        writer_identity: pb.writer_identity.clone(), created: time_from_proto(pb.create_time), updated: time_from_proto(pb.update_time),
+    }
+}
+
+priv fn exclusions_to_proto(from: Vec<Exclusion>) -> Vec<googleapis.logging.v2.LogExclusion> {
+    let out: Vec<googleapis.logging.v2.LogExclusion> = []
+    for x in from { out.push(googleapis.logging.v2.LogExclusion { name: x.name.clone(), filter: x.filter.clone(), description: x.description.clone(), disabled: x.disabled }) }
+    out
+}

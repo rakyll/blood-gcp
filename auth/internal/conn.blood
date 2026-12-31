@@ -1,0 +1,525 @@
+/// gRPC connections for the Google Cloud clients in this repository. Not a public API. Use a
+/// client such as `bigtable.Client` or `storage.Client`. May change at any time.
+///
+/// Blood's own `grpc.Channel` labels requests `application/grpc+proto`, which Google's servers
+/// answer with HTTP 404, so this file sends the calls itself and labels them `application/grpc`.
+namespace auth.internal
+
+priv const CONTENT_TYPE: str = "application/grpc"
+priv const USER_AGENT: str = "blood-gcp/0.1.0"
+/// `send` waits for the network once this much of a stream's data is still unsent.
+priv const SEND_HIGH_WATER: u64 = 4_194_304
+/// Check a connection that has been quiet this long before trusting it with a call.
+priv const IDLE_CHECK_NS: u64 = 1_000_000_000
+/// Replace a connection that has been quiet this long; network equipment may have dropped it.
+priv const IDLE_MAX_NS: u64 = 240_000_000_000
+/// A call that times out after this much silence casts doubt on its connection.
+priv const SILENCE_NS: u64 = 10_000_000_000
+priv const CLEANUP_MS: u64 = 1_000
+
+/// Which server to call, and how. Build one with [[Endpoint.google]] or [[Endpoint.emulator]].
+pub struct Endpoint {
+    priv url: http.Url,
+    priv plaintext: bool,
+    priv connect_timeout_ms: u64 = 10_000,
+    priv max_message_bytes: u64 = 268_435_456,
+}
+
+/// A Google API host such as `bigtable.googleapis.com`, over verified TLS.
+pub fn Endpoint.google(host: str) -> Endpoint fails { grpc.Status } {
+    Endpoint { url: endpoint_url("https", host)?, plaintext: false }
+}
+
+/// A local emulator such as `localhost:8086`, without encryption. Use it only with
+/// [[auth.Credentials.anonymous]]; a real token is never sent this way.
+pub fn Endpoint.emulator(address: str) -> Endpoint fails { grpc.Status } {
+    Endpoint { url: endpoint_url("http", address)?, plaintext: true }
+}
+
+pub fn Endpoint.with_connect_timeout_ms(move e: Endpoint, ms: u64) -> Endpoint {
+    let out = move e
+    out.connect_timeout_ms = ms
+    out
+}
+
+/// The largest single message to accept or send (256 MiB unless changed).
+pub fn Endpoint.with_max_message_bytes(move e: Endpoint, bytes: u64) -> Endpoint {
+    let out = move e
+    out.max_message_bytes = bytes
+    out
+}
+
+priv fn endpoint_url(scheme: str, address: str) -> http.Url fails { grpc.Status } {
+    let url: http.Url = try {
+        http.parse_url("$scheme://$address/")?
+    } catch { _ => fail grpc.Status.invalid_argument("\"$address\" is not a host name") }
+    if url.target != "/" || url.host.len == 0 { fail grpc.Status.invalid_argument("\"$address\" is not a host name") }
+    url
+}
+
+/// Settings for one call.
+pub struct CallOptions {
+    /// Time allowed for the whole call, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// Set when repeating the call does no harm, so it may be sent again after a temporary error.
+    /// Calls that certainly never reached the server are always sent again.
+    pub idempotent: bool = false,
+    /// Extra request headers, such as `x-goog-request-params`.
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// One open call on a [[Conn]].
+@derive(Copy, std.Eq)
+pub struct Stream { priv link: u64, priv id: u32 }
+
+priv struct Live {
+    state: grpc.CallState,
+    /// Received bytes the server has not yet been told it may replace.
+    held: u64 = 0,
+    /// The server said it never started this call.
+    untouched: bool = false,
+}
+
+/// One HTTP/2 connection and its calls.
+priv struct Link {
+    id: u64,
+    socket: http.H2Socket,
+    calls: Vec<Live>,
+    broken: Option<grpc.Status> = .None,
+    last_used: u64,
+    last_heard: u64,
+    /// A call timed out while the server was silent, so new calls go elsewhere.
+    suspect: bool = false,
+}
+
+/// A connection to one Google Cloud API. Connects on first use, adds auth to calls, and replaces
+/// the network connection when the server closes it. Must be closed with [[Conn.close]].
+pub struct Conn {
+    priv endpoint: Endpoint,
+    priv creds: auth.Credentials,
+    priv roots: Option<tls.TrustStore> = .None,
+    priv links: Vec<Link>,
+    priv next_link: u64 = 1,
+}
+
+/// Prepares a connection. Nothing is sent until the first call.
+pub fn Conn.new(move endpoint: Endpoint, move creds: auth.Credentials) -> Conn fails { grpc.Status } {
+    if endpoint.plaintext && !creds.is_anonymous() {
+        fail grpc.Status.failed_precondition("refusing to send credentials over an unencrypted connection")
+    }
+    Conn { endpoint, creds, links: Vec.new_linear<Link>() }
+}
+
+/// Closes the connection, abandoning any calls still open.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Conn { links, .. } = move c
+    links.drain_with({ move link: Link => close_link(move link) })
+}
+
+priv fn close_link(move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Link { socket, .. } = move link
+    http.H2Socket.close(move socket)
+}
+
+/// Sends one request and returns the one reply. `path` looks like
+/// `/google.bigtable.v2.Bigtable/PingAndWarm`; request and reply are encoded protobuf messages.
+pub fn Conn.unary(mut c: Conn, path: str, request: [u8], options: CallOptions = CallOptions {}) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = deadline_after(options.timeout_ms)
+    let backoff: auth.internal.Backoff = auth.internal.Backoff.new()
+    loop {
+        let untouched: bool = false
+        try {
+            break unary_once(mut c, path, request, options, deadline, mut untouched)?
+        } catch { err => {
+            if !(err.code is .Unavailable) || !(untouched || options.idempotent) { fail err }
+            if !backoff.pause(deadline) { fail err }
+        } }
+    }
+}
+
+priv fn unary_once(mut c: Conn, path: str, request: [u8], options: CallOptions, deadline: u64, mut untouched: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    untouched = true
+    let s: Stream = open_stream(mut c, path, options, deadline)?
+    untouched = false
+    try {
+        c.send(s, request, true)?
+        let .Some(reply) = c.recv(s)? else { fail grpc.Status.internal("the server sent no reply") }
+        if c.recv(s)? is .Some(_) { fail grpc.Status.internal("the server sent more than one reply") }
+        c.finish(s)
+        reply
+    } catch { err => {
+        if find(c, s) is .Some((l, i)) { untouched = c.links[l].calls[i].untouched }
+        c.finish(s)
+        fail err
+    } }
+}
+
+/// Starts a streaming call. Send with [[Conn.send]], receive with [[Conn.recv]], and always end
+/// with [[Conn.finish]]. Only connecting is retried.
+pub fn Conn.start(mut c: Conn, path: str, options: CallOptions = CallOptions {}) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = deadline_after(options.timeout_ms)
+    let backoff: auth.internal.Backoff = auth.internal.Backoff.new()
+    loop {
+        try {
+            break open_stream(mut c, path, options, deadline)?
+        } catch { err => {
+            if !(err.code is .Unavailable) || !backoff.pause(deadline) { fail err }
+        } }
+    }
+}
+
+/// Starts a call with a single request and any number of replies.
+pub fn Conn.server_stream(mut c: Conn, path: str, request: [u8], options: CallOptions = CallOptions {}) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let s: Stream = c.start(path, options)?
+    try {
+        c.send(s, request, true)?
+    } catch { err => { c.finish(s); fail err } }
+    s
+}
+
+/// Sends one message; `last` says no more will follow. Waits while the network is behind.
+pub fn Conn.send(mut c: Conn, s: Stream, message: [u8], last: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let .Some((l, i)) = find(c, s) else { fail unknown_stream() }
+    if c.links[l].calls[i].state.terminal_status() is .Some(status) { fail ended_early(status) }
+    if !c.links[l].calls[i].state.send_open() { fail grpc.Status.failed_precondition("this call's last message was already sent") }
+    let deadline: u64 = c.links[l].calls[i].state.deadline()
+    let frame: Vec<u8> = c.links[l].calls[i].state.encode_request(message)?
+    try {
+        c.links[l].socket.send_data(s.id, frame.view_of(), last)?
+    } catch { err => {
+        let status: grpc.Status = h2_status(err)
+        c.links[l].calls[i].state.fail_stream(status)
+        fail status
+    } }
+    if last { c.links[l].calls[i].state.mark_half_closed() }
+    flush(mut c.links[l], deadline)?
+    while c.links[l].socket.queued_out(s.id) > SEND_HIGH_WATER {
+        pump(mut c.links[l], s.id, deadline)?
+        if call_index(c.links[l], s.id) is .Some(at) {
+            if c.links[l].calls[at].state.terminal_status() is .Some(status) { fail ended_early(status) }
+        }
+    }
+}
+
+/// Waits for the next message. Returns `.None` once the server has ended the call successfully.
+/// If `wait_until` (monotonic nanoseconds) passes first, the call is over.
+pub fn Conn.recv(mut c: Conn, s: Stream, wait_until: u64 = std.u64.MAX) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let .Some((l, i)) = find(c, s) else { fail unknown_stream() }
+    let deadline: u64 = std.num.min<u64>(wait_until, c.links[l].calls[i].state.deadline())
+    loop {
+        if c.links[l].calls[i].state.take_message() is .Some(message) { return .Some(message) }
+        if c.links[l].calls[i].state.terminal_status() is .Some(status) {
+            if status.is_ok() { return .None }
+            fail status
+        }
+        // Nothing complete is waiting, so let the server send as much again. Holding this back
+        // until now is what stops a fast server from filling memory.
+        let held: u64 = c.links[l].calls[i].held
+        if held > 0 {
+            c.links[l].calls[i].held = 0
+            try {
+                c.links[l].socket.release_stream_capacity(s.id, held)?
+            } catch { err => fail h2_status(err) }
+        }
+        pump(mut c.links[l], s.id, deadline)?
+    }
+}
+
+/// What [[Conn.recv_within]] found.
+pub enum Received {
+    Message(Vec<u8>),
+    /// The server has ended the call successfully.
+    End,
+    /// Nothing yet. The call goes on.
+    Nothing,
+}
+
+/// Like [[Conn.recv]], but if `wait_until` (monotonic nanoseconds) passes first the call goes on.
+pub fn Conn.recv_within(mut c: Conn, s: Stream, wait_until: u64) -> Received
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let .Some((l, i)) = find(c, s) else { fail unknown_stream() }
+    loop {
+        if c.links[l].calls[i].state.take_message() is .Some(message) { return .Message(message) }
+        if c.links[l].calls[i].state.terminal_status() is .Some(status) {
+            if status.is_ok() { return .End }
+            fail status
+        }
+        let held: u64 = c.links[l].calls[i].held
+        if held > 0 {
+            c.links[l].calls[i].held = 0
+            try {
+                c.links[l].socket.release_stream_capacity(s.id, held)?
+            } catch { err => fail h2_status(err) }
+        }
+        if !(step(mut c.links[l], wait_until)) && c.links[l].broken is .None { return .Nothing }
+        c.links[l].last_heard = std.sys.Clock.now()
+    }
+}
+
+/// Ends a call, telling the server to stop if it is still running. Safe to call twice.
+pub fn Conn.finish(mut c: Conn, s: Stream)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some((l, i)) = find(c, s) else { return }
+    let done: bool = c.links[l].calls[i].state.is_finished()
+    let _ = c.links[l].calls.swap_remove(i) ?? return
+    if c.links[l].broken is .None && c.links[l].socket.has_stream(s.id) {
+        c.links[l].socket.drop_queued_data(s.id)
+        c.links[l].socket.reset(s.id, if done { http.H2Code.NoError } else { http.H2Code.Cancel })
+        flush(mut c.links[l], http.read_deadline(std.sys.Clock.now(), CLEANUP_MS)) ?? ()
+    }
+    c.links[l].last_used = std.sys.Clock.now()
+    reap(mut c)
+}
+
+// ---- Connections -------------------------------------------------------------------------
+
+priv fn open_stream(mut c: Conn, path: str, options: CallOptions, deadline: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let metadata = grpc.Metadata.new()
+    let token: Option<str> = try { c.creds.bearer()? } catch { err => fail auth_status(err) }
+    if token is .Some(t) { metadata.append("authorization", "Bearer $t")? }
+    metadata.append("user-agent", USER_AGENT)?
+    if c.creds.quota_project() is .Some(project) { metadata.append("x-goog-user-project", project)? }
+    for header in options.headers { metadata.append(header.0, header.1)? }
+
+    let l: u64 = usable_link(mut c, deadline)?
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail timed_out() }
+    let call = grpc.CallOptions.default().with_metadata(move metadata)
+    if deadline != std.u64.MAX { call = call.with_timeout_ns(deadline - now) }
+    let scheme: str = if c.endpoint.plaintext { "http" } else { "https" }
+    let headers: Vec<http.H2Field> = grpc.request_headers(path, scheme, authority(c.endpoint.url), move call, 0)?
+    for i in 0..headers.len() {
+        if std.bytes.eq(headers[i].name.view_of(), b"content-type") { headers[i].value = std.bytes.of_str(CONTENT_TYPE) }
+    }
+    let id: u32 = try {
+        c.links[l].socket.open_stream(move headers, false)?
+    } catch { err => fail grpc.Status.unavailable("could not start a call: $err") }
+    let max: u64 = c.endpoint.max_message_bytes
+    let limits = grpc.EnvelopeLimits { max_recv_message_bytes: max, max_send_message_bytes: max }
+    c.links[l].calls.push(Live { state: grpc.CallState.new(id, deadline, .Identity, limits, std.u64.MAX, std.u64.MAX) })
+    c.links[l].last_used = now
+    Stream { link: c.links[l].id, id }
+}
+
+/// Finds a connection that can take another call, or makes one.
+priv fn usable_link(mut c: Conn, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { grpc.Status } {
+    for l in 0..c.links.len() {
+        let quiet: u64 = std.sys.Clock.now() - c.links[l].last_used
+        if c.links[l].calls.len() == 0 {
+            if quiet > IDLE_MAX_NS { mark_broken(mut c.links[l], grpc.Status.unavailable("idle for too long")) }
+            if quiet > IDLE_CHECK_NS { catch_up(mut c.links[l]) }
+        }
+    }
+    reap(mut c)
+    for l in 0..c.links.len() {
+        if link_usable(c.links[l]) { return l }
+    }
+
+    if !c.endpoint.plaintext && c.roots is .None {
+        c.roots = try { .Some(tls.TrustStore.system()?) } catch { err => fail grpc.Status.failed_precondition("cannot read the system's trusted certificates: $err") }
+    }
+    let roots: tls.TrustStore = c.roots.clone() ?? tls.TrustStore.new()
+    let connect_by: u64 = std.num.min<u64>(deadline, http.read_deadline(std.sys.Clock.now(), c.endpoint.connect_timeout_ms))
+    let plain: bool = c.endpoint.plaintext
+    let max: u64 = c.endpoint.max_message_bytes
+    let config = http.H2Config.streaming()
+    config.max_send_body = max + 5
+    config.max_send_buffered = max + 2 * SEND_HIGH_WATER
+    let socket: http.H2Socket = try {
+        http.H2Socket.connect(c.endpoint.url, http.H2Policy { allow_http: plain, allow_private_ips: plain }, roots, config, connect_by)?
+    } catch { err => fail grpc.Status.unavailable("cannot connect to ${c.endpoint.url.host}: $err") }
+    let now: u64 = std.sys.Clock.now()
+    c.links.push_linear(Link { id: c.next_link, socket, calls: [], last_used: now, last_heard: now })
+    c.next_link += 1
+    c.links.len() - 1
+}
+
+priv fn link_usable(link: Link) -> bool { link.broken is .None && !link.suspect && !link.socket.draining() }
+
+/// Drops connections that are broken or being closed by the server, once their calls are over.
+priv fn reap(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let kept: Vec<Link> = Vec.new_linear<Link>()
+    let links: Vec<Link> = move c.links
+    links.drain_with({ move link: Link =>
+        if link.calls.len() > 0 || link_usable(link) { kept.push_linear(move link) } else { close_link(move link) }
+    })
+    c.links = move kept
+}
+
+/// Reads whatever the server sent while the connection was idle, such as a goodbye.
+priv fn catch_up(mut link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for _ in 0..64 {
+        if !link_usable(link) { return }
+        if !(step(mut link, std.sys.Clock.now() + 1_000_000)) { return }
+    }
+}
+
+priv fn mark_broken(mut link: Link, status: grpc.Status) {
+    if link.broken is .None { link.broken = .Some(status.clone()) }
+    for i in 0..link.calls.len() { link.calls[i].state.fail_stream(status) }
+}
+
+priv fn flush(mut link: Link, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    if link.broken is .Some(status) { fail status.clone() }
+    try {
+        link.socket.flush(deadline)?
+    } catch { err => {
+        mark_broken(mut link, grpc.Status.unavailable("the connection was lost: $err"))
+        fail if err is .Timeout {} { timed_out() } else { grpc.Status.unavailable("the connection was lost: $err") }
+    } }
+}
+
+/// Waits for network activity on behalf of call `id`, failing that call when time runs out.
+priv fn pump(mut link: Link, id: u32, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let now: u64 = std.sys.Clock.now()
+    if now < deadline {
+        if step(mut link, deadline) { link.last_heard = std.sys.Clock.now() }
+        return
+    }
+    if now - link.last_heard > SILENCE_NS { link.suspect = true }
+    if call_index(link, id) is .Some(i) { link.calls[i].state.fail_stream(timed_out()) }
+    fail timed_out()
+}
+
+/// Handles one network event. Returns `false` when nothing arrived before `deadline`.
+priv fn step(mut link: Link, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if link.broken is .Some(_) { return false }
+    let polled: http.H2Poll = try {
+        link.socket.poll_stream(deadline)?
+    } catch {
+        http.H2Error { stream, code } => {
+            let status: grpc.Status = h2_status(http.H2Error { stream, code })
+            if stream == 0 {
+                mark_broken(mut link, grpc.Status.unavailable("the connection was lost: ${status.message}"))
+            } else if call_index(link, stream) is .Some(i) {
+                link.calls[i].state.fail_stream(status)
+            }
+            return true
+        },
+        _ => {
+            mark_broken(mut link, grpc.Status.unavailable("the connection was lost"))
+            return true
+        },
+    }
+    match polled {
+        .Event(event) => on_event(mut link, event),
+        .Progress => (),
+        .Timeout => return false,
+        .Eof => mark_broken(mut link, grpc.Status.unavailable("the server closed the connection")),
+    }
+    true
+}
+
+priv fn on_event(mut link: Link, event: http.H2StreamEvent) {
+    match event {
+        .Headers { stream, headers, end_stream } => {
+            let .Some(i) = call_index(link, stream) else { return }
+            try {
+                if end_stream {
+                    link.calls[i].state.apply_trailers_only(grpc.parse_trailers_only(headers)?)
+                } else {
+                    link.calls[i].state.apply_initial_headers(grpc.parse_response_headers(headers)?)?
+                }
+            } catch { err => link.calls[i].state.fail_stream(err) }
+        },
+        .Data { stream, bytes, end_stream } => {
+            let .Some(i) = call_index(link, stream) else { return }
+            link.calls[i].held += bytes.len()
+            try {
+                link.calls[i].state.feed_data(bytes.view_of())?
+            } catch { err => link.calls[i].state.fail_stream(err) }
+            if end_stream { link.calls[i].state.apply_end_without_trailers() }
+        },
+        .Trailers { stream, trailers } => {
+            let .Some(i) = call_index(link, stream) else { return }
+            try {
+                link.calls[i].state.apply_trailers(grpc.parse_trailers(trailers)?)
+            } catch { err => link.calls[i].state.fail_stream(err) }
+        },
+        .Reset { stream, code } => {
+            let .Some(i) = call_index(link, stream) else { return }
+            if code == H2_REFUSED_STREAM { link.calls[i].untouched = true }
+            link.calls[i].state.fail_stream(grpc.Status.h2_reset(code))
+        },
+        .GoAway { last, .. } => {
+            // Calls numbered up to `last` still finish here; the server never saw later ones.
+            for i in 0..link.calls.len() {
+                if link.calls[i].state.stream_id() > last && !link.calls[i].state.is_finished() {
+                    link.calls[i].untouched = true
+                    link.calls[i].state.fail_stream(grpc.Status.unavailable("the server is closing the connection"))
+                }
+            }
+        },
+        .Informational { .. } => (),
+    }
+}
+
+priv const H2_REFUSED_STREAM: u32 = 7
+
+// ---- Small helpers -----------------------------------------------------------------------
+
+priv fn find(c: Conn, s: Stream) -> Option<(u64, u64)> {
+    for l in 0..c.links.len() {
+        if c.links[l].id == s.link {
+            let .Some(i) = call_index(c.links[l], s.id) else { return .None }
+            return .Some((l, i))
+        }
+    }
+    .None
+}
+
+priv fn call_index(link: Link, id: u32) -> Option<u64> {
+    for i in 0..link.calls.len() {
+        if link.calls[i].state.stream_id() == id { return .Some(i) }
+    }
+    .None
+}
+
+/// `timeout_ms` from now on the monotonic clock; zero means never.
+pub fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0 { std.u64.MAX } else { http.read_deadline(std.sys.Clock.now(), timeout_ms) }
+}
+
+priv fn authority(url: http.Url) -> str {
+    if url.port == 0 || url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" }
+}
+
+priv fn timed_out() -> grpc.Status { grpc.Status.deadline_exceeded("the call took too long") }
+
+priv fn unknown_stream() -> grpc.Status { grpc.Status.failed_precondition("this call has already been finished") }
+
+/// The server may end a call before reading every message; an early success is still an ending.
+priv fn ended_early(status: grpc.Status) -> grpc.Status {
+    if status.is_ok() { grpc.Status.failed_precondition("the server has already ended this call") } else { status.clone() }
+}
+
+/// The status a client reports when auth fails.
+pub fn auth_status(err: auth.Error) -> grpc.Status {
+    let text: str = "auth failed: ${err.message()}"
+    if err is .Unavailable { .. } { grpc.Status.unavailable(text) } else { grpc.Status.unauthenticated(text) }
+}
+
+priv fn h2_status(err: http.H2Error) -> grpc.Status {
+    match err.code {
+        .EnhanceYourCalm => grpc.Status.resource_exhausted("the message is too large"),
+        .RefusedStream | .StreamClosed | .NoError => grpc.Status.unavailable("the server ended the call"),
+        .Cancel => grpc.Status.cancelled("the server cancelled the call"),
+        _ => grpc.Status.internal("HTTP/2 error: $err"),
+    }
+}

@@ -1,0 +1,205 @@
+/// Writing entries.
+namespace logging
+
+/// Entries are sent once this many are waiting, or this many bytes, or the oldest has waited this
+/// long. Google's limits on one request are higher.
+priv const SEND_AT_ENTRIES: u64 = 1_000
+priv const SEND_AT_BYTES: u64 = 4_000_000
+priv const SEND_AFTER_NS: u64 = 1_000_000_000
+
+/// A [[Collector]] drops entries once this many are waiting, or this many bytes.
+priv const MAX_WAITING_ENTRIES: u64 = 20_000
+priv const MAX_WAITING_BYTES: u64 = 32_000_000
+
+/// Google's limit on one entry is 256 KB; this leaves it to Google to refuse those just above.
+priv const MAX_ENTRY_BYTES: u64 = 1_000_000
+
+/// Entries not sent yet.
+priv struct Pending {
+    entries: Vec<googleapis.logging.v2.LogEntry> = [],
+    bytes: u64 = 0,
+    /// When the first of them was logged, by the monotonic clock.
+    since: u64 = 0,
+    /// The first thing that went wrong since the last flush.
+    failure: Option<grpc.Status> = .None,
+    id_prefix: str,
+    next_id: u64 = 0,
+}
+
+/// Settings for [[Client.logger]], used for every entry it writes.
+@derive(std.Eq, std.Show)
+pub struct LoggerConfig {
+    /// Where the entries come from; by default the type `global`, which says only the project.
+    /// [[detect_resource]] finds out.
+    pub resource: Option<Resource> = .None,
+    /// Added to the entry's own, which win.
+    pub labels: Vec<(str, str)> = [],
+}
+
+/// Where a logger's entries go and what they say.
+priv struct Target { project: str, id: str, config: LoggerConfig }
+
+/// Writes to one log.
+pub struct Logger { priv client: view Client, priv to: Target }
+
+/// Writes to the log called `id`, such as `my-log`, which need not exist yet. It may hold letters,
+/// digits, and `/ _ - .`.
+pub fn Client.logger(c: Client, id: str, config: LoggerConfig = LoggerConfig {}) -> Logger from { c } {
+    Logger { client: c, to: Target { project: c.project.clone(), id: id.clone(), config: config.clone() } }
+}
+
+/// Logs an entry without waiting for Google, mostly. Entries are collected, and the call that
+/// makes a thousand of them, or comes a second after the first, sends them all. So call
+/// [[Client.flush]] before a long pause. If something goes wrong the entries are lost, and
+/// [[Client.flush]] says why.
+pub fn Logger.log(l: Logger, entry: Entry) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    try {
+        let pb = prepare(l.client.pending, l.to, entry)?
+        let now: u64 = std.sys.Clock.now()
+        let due: Vec<googleapis.logging.v2.LogEntry> = std.sync.Shared.with_mutex(l.client.pending) { mut p =>
+            add(mut p, pb, now)
+            if p.entries.len() >= SEND_AT_ENTRIES || p.bytes >= SEND_AT_BYTES || now - p.since >= SEND_AFTER_NS { take(mut p) } else { [] }
+        }
+        if due.len() > 0 { send(l.client, due)? }
+    } catch { err => note(l.client.pending, err) }
+}
+
+/// Logs an entry and waits until Google has it. For the few that matter most; [[Logger.log]] is
+/// much faster.
+pub fn Logger.log_sync(l: Logger, entry: Entry) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } { send(l.client, [prepare(l.client.pending, l.to, entry)?])? }
+
+/// Sends every entry still waiting, of all loggers. Fails if any entry was lost since the last
+/// flush, with the first reason.
+pub fn Client.flush(c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let due: Vec<googleapis.logging.v2.LogEntry> = std.sync.Shared.with_mutex(c.pending) { mut p => take(mut p) }
+    let sent: Result<(), grpc.Status> = if due.len() > 0 { try send(c, due) } else { .Ok(()) }
+    let before: Option<grpc.Status> = std.sync.Shared.with_mutex(c.pending) { mut p =>
+        let failure = p.failure.clone()
+        p.failure = .None
+        failure
+    }
+    if before is .Some(err) { fail err.clone() }
+    sent?
+}
+
+/// Takes entries for a logger from any task, without sending them. For [[StdLog]]. Close it with
+/// [[Collector.close]].
+pub struct Collector { priv pending: std.sync.Shared<std.sync.Mutex<Pending>>, priv to: Target }
+
+/// Its entries wait until [[Client.flush]], [[Client.close]] or an entry logged with
+/// [[Logger.log]] sends them. If too many wait, more are dropped, which [[Client.flush]] reports.
+pub fn Logger.collector(l: Logger) -> Collector { Collector { pending: std.sync.Shared.share(l.client.pending), to: l.to.clone() } }
+
+/// Gives up the collector. Its entries still wait to be sent.
+pub fn Collector.close(move c: Collector) {
+    let Collector { pending, .. } = move c
+    std.sync.Shared.release_mutex(move pending)
+}
+
+priv fn collect(c: Collector, entry: Entry) needs { std.sys.Clock } {
+    try {
+        let pb = prepare(c.pending, c.to, entry)?
+        let now: u64 = std.sys.Clock.now()
+        let full: bool = std.sync.Shared.with_mutex(c.pending) { mut p =>
+            let full: bool = p.entries.len() >= MAX_WAITING_ENTRIES || p.bytes >= MAX_WAITING_BYTES
+            if !full { add(mut p, pb, now) }
+            full
+        }
+        if full { fail grpc.Status.new(.ResourceExhausted, "entries were dropped because too many were waiting; call flush more often") }
+    } catch { err => note(c.pending, err) }
+}
+
+/// Keeps the reason for the next flush.
+priv fn note(pending: std.sync.Shared<std.sync.Mutex<Pending>>, err: grpc.Status) {
+    std.sync.Shared.with_mutex(pending) { mut p => if p.failure is .None { p.failure = .Some(err.clone()) } }
+}
+
+priv fn add(mut p: Pending, pb: googleapis.logging.v2.LogEntry, now: u64) {
+    if p.entries.len() == 0 { p.since = now }
+    p.bytes += googleapis.logging.v2.LogEntry.encoded_len(pb) + 8
+    p.entries.push(pb.clone())
+}
+
+priv fn take(mut p: Pending) -> Vec<googleapis.logging.v2.LogEntry> {
+    let out: Vec<googleapis.logging.v2.LogEntry> = p.entries.clone()
+    p.entries.clear()
+    p.bytes = 0
+    out
+}
+
+/// Fills in what the entry does not say.
+priv fn prepare(pending: std.sync.Shared<std.sync.Mutex<Pending>>, to: Target, entry: Entry) -> googleapis.logging.v2.LogEntry needs { std.sys.Clock } fails { grpc.Status } {
+    let pb = entry_to_proto(entry)?
+    pb.log_name = log_path(to.project, to.id)?
+    if pb.timestamp is .None { pb.timestamp = .Some(time_to_proto(std.sys.Clock.wall())) }
+    // The ID lets Google drop an entry it gets twice, and keeps those of one moment in order.
+    if pb.insert_id.len() == 0 {
+        pb.insert_id = std.sync.Shared.with_mutex(pending) { mut p =>
+            p.next_id += 1
+            let n: str = "${p.next_id}"
+            "${p.id_prefix}${"000000000000"[0..12 - std.num.min<u64>(n.len(), 12)]}$n"
+        }
+    }
+    for extra in to.config.labels {
+        let own: bool = false
+        for x in pb.labels { if x.key == extra.0 { own = true } }
+        if !own { pb.labels.push(googleapis.logging.v2.LogEntry_LabelsEntry { key: extra.0.clone(), value: extra.1.clone() }) }
+    }
+    if pb.resource is .None {
+        pb.resource = .Some(resource_to_proto(to.config.resource ?? Resource { type: "global", labels: [("project_id", to.project.clone())] }))
+    }
+    if googleapis.logging.v2.LogEntry.encoded_len(pb) > MAX_ENTRY_BYTES { fail invalid("the entry is too large; Google takes at most 256 KB") }
+    pb
+}
+
+/// Sends the entries in as many requests as they need, and goes on after one that fails.
+priv fn send(c: Client, entries: Vec<googleapis.logging.v2.LogEntry>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let sizes: Vec<u64> = []
+    for pb in entries { sizes.push(googleapis.logging.v2.LogEntry.encoded_len(pb) + 8) }
+    let failure: Option<grpc.Status> = .None
+    let from: u64 = 0
+    for end in batch_ends(sizes.view_of()) {
+        // Partial success, so one bad entry does not keep the others out.
+        let request: Vec<u8> = googleapis.logging.v2.WriteLogEntriesRequest { entries: entries[from..end].to_vec(), partial_success: true }.encode()
+        from = end
+        // Repeatable, since entries carry IDs, by which Google drops those it gets twice.
+        try { let _ = call(c, "${LOGS}WriteLogEntries", request.view_of(), "", true)? } catch { err => {
+            // A refusal concerns this batch only; anything else would hold up the others too.
+            if !(err.code is .InvalidArgument) { fail failure ?? err }
+            if failure is .None { failure = .Some(err) }
+        } }
+    }
+    if failure is .Some(err) { fail err.clone() }
+}
+
+/// Where each request ends, given the size of every entry.
+priv fn batch_ends(sizes: [u64]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let from: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..sizes.len() {
+        if i > from && (i - from >= SEND_AT_ENTRIES || bytes + sizes[i] > SEND_AT_BYTES + MAX_ENTRY_BYTES) {
+            ends.push(i)
+            from = i
+            bytes = 0
+        }
+        bytes += sizes[i]
+    }
+    if sizes.len() > 0 { ends.push(sizes.len()) }
+    ends
+}
+
+test "requests stay within Google's limits" {
+    assert batch_ends([]).len() == 0 && batch_ends([5]) == [1]
+    assert batch_ends([3_000_000, 2_000_000, 1, 4_999_999, 1]) == [2, 4, 5]
+    let small: Vec<u64> = []
+    for _ in 0..2_500 { small.push(10) }
+    assert batch_ends(small.view_of()) == [1_000, 2_000, 2_500]
+}
+
+priv fn random_prefix() -> str needs { std.sys.Random } fails { grpc.Status } {
+    try { "${std.enc.hex_str(std.sys.Random.bytes(8)?.view_of())}-" } catch { _ => fail grpc.Status.internal("this machine gives no random numbers") }
+}

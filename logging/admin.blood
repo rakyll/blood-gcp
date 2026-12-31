@@ -1,0 +1,85 @@
+/// Reading entries, and managing logs.
+namespace logging
+
+/// Gives entries one at a time. Made by [[Client.entries]].
+pub struct EntryIterator {
+    /// Only entries that match, such as `severity>=ERROR AND logName="projects/P/logs/my-log"`. See
+    /// https://cloud.google.com/logging/docs/view/logging-query-language. Without `timestamp` in
+    /// it, only entries of the last 24 hours are found.
+    pub filter: str = "",
+    /// Start with the newest instead of the oldest.
+    pub newest_first: bool = false,
+    /// How many to fetch at once, up to 1,000. Google allows only 60 requests a minute.
+    pub page_size: u32 = 1_000,
+    priv client: view Client,
+    /// The filter in use, once started.
+    priv used: str = "",
+    /// The current page, last first.
+    priv items: Vec<Entry> = [],
+    priv page_token: str = "",
+    priv done: bool = false,
+}
+
+/// The project's entries, as in `while entries.next()? is .Some(e) { .. }`. Set the iterator's fields
+/// before the first `next`. New entries show up after a few seconds.
+pub fn Client.entries(c: Client, filter: str = "") -> EntryIterator from { c } { EntryIterator { client: c, filter: filter.clone() } }
+
+/// The next entry, or `.None` after the last.
+pub fn EntryIterator.next(mut it: EntryIterator) -> Option<Entry> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    loop {
+        if it.items.try_pop() is .Some(found) { return .Some(found) }
+        if it.done { return .None }
+        if it.used.len() == 0 { it.used = with_time(it.filter, std.sys.Clock.wall()) }
+        let request = googleapis.logging.v2.ListLogEntriesRequest {
+            resource_names: ["projects/${it.client.project}"], filter: it.used.clone(), order_by: if it.newest_first { "timestamp desc" } else { "timestamp asc" },
+            page_size: std.num.min<u32>(it.page_size, 1_000).to_i32(), page_token: it.page_token.clone(),
+        }
+        let bytes: Vec<u8> = call(it.client, "${LOGS}ListLogEntries", request.encode().view_of(), "", true)?
+        let reply = decoded(try googleapis.logging.v2.ListLogEntriesResponse.decode(bytes.view_of(), wire_limits()))?
+        for pb in reply.entries { it.items.push(entry_from_proto(pb)) }
+        it.items.reverse()
+        it.done = reply.next_page_token.len() == 0
+        it.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// Without a time Google would search everything it keeps, which can take minutes.
+priv fn with_time(filter: str, now: std.time.Timestamp) -> str {
+    if std.text.ascii_lower_str(filter).contains("timestamp") { return filter.clone() }
+    let from: str = "timestamp >= \"${std.time.format_rfc3339(std.time.Timestamp { ns: now.ns - 86_400_000_000_000 })}\""
+    if filter.trim().len() == 0 { from } else { "($filter\n) AND $from" }
+}
+
+/// The IDs of the project's logs that have entries.
+pub fn Client.logs(c: Client) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<str> = []
+    let token: str = ""
+    loop {
+        let parent: str = "projects/${c.project}"
+        let request = googleapis.logging.v2.ListLogsRequest { parent: parent.clone(), page_token: token.clone(), page_size: 1_000 }
+        let bytes: Vec<u8> = call(c, "${LOGS}ListLogs", request.encode().view_of(), routing("parent", parent), true)?
+        let reply = decoded(try googleapis.logging.v2.ListLogsResponse.decode(bytes.view_of(), wire_limits()))?
+        for name in reply.log_names { out.push(log_id(name)) }
+        if reply.next_page_token.len() == 0 { return out }
+        token = reply.next_page_token.clone()
+    }
+}
+
+/// Deletes the log called `id` and its entries. It comes back when something is logged to it.
+/// Entries written just before may stay.
+pub fn Client.delete_log(c: Client, id: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = log_path(c.project, id)?
+    let request = googleapis.logging.v2.DeleteLogRequest { log_name: name.clone() }
+    let _ = call(c, "${LOGS}DeleteLog", request.encode().view_of(), routing("log_name", name), false)?
+}
+
+test "searches cover a day unless they say otherwise" {
+    let now = std.time.parse_rfc3339("2026-01-02T03:04:05Z")?
+    assert with_time(" ", now) == "timestamp >= \"2026-01-01T03:04:05Z\""
+    // The line break keeps a comment at the end from swallowing the rest.
+    assert with_time("a OR b", now) == "(a OR b\n) AND timestamp >= \"2026-01-01T03:04:05Z\""
+    assert with_time("Timestamp > \"2020\"", now) == "Timestamp > \"2020\""
+}

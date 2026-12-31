@@ -1,0 +1,122 @@
+/// Cloud SQL, for managed PostgreSQL, MySQL and SQL Server.
+///
+/// This manages instances, and the databases, users and backups in them. To run queries, connect to
+/// an instance with a client for its database.
+///
+/// Every error is a [[grpc.Status]], as in the other clients, although Cloud SQL is called over
+/// plain HTTPS.
+namespace sql
+
+priv const HOST: str = "https://sqladmin.googleapis.com"
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use. For a local test server, start it with `http://` and use
+    /// [[auth.Credentials.anonymous]]; nothing else is sent unencrypted.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// Time allowed for [[Operation.wait]]. When the time is up the operation still goes on. Zero
+    /// means no limit.
+    pub operation_timeout_ms: u64 = 3_600_000,
+}
+
+/// Works on one project. Close it when done.
+pub struct Client {
+    priv rest: auth.internal.Rest,
+    priv project: str,
+    priv operation_timeout_ms: u64,
+}
+
+/// A client for the project called `project`.
+pub fn Client.new(project: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    auth.internal.check_name(project, "project")?
+    let ClientConfig { credentials, endpoint, timeout_ms, operation_timeout_ms } = move config
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let rest = auth.internal.Rest.new("Cloud SQL", "${endpoint ?? HOST}/v1", move creds, timeout_ms)?
+    Client { rest, project: project.clone(), operation_timeout_ms }
+}
+
+/// Gives up the client. Operations it started go on.
+pub fn Client.close(move c: Client) {
+    let Client { rest, .. } = move c
+    auth.internal.Rest.close(move rest)
+}
+
+// ---- Tiers -------------------------------------------------------------------------------
+
+/// A machine type an instance can have.
+@derive(std.Eq, std.Show)
+pub struct Tier {
+    /// Such as `db-f1-micro`.
+    pub name: str,
+    pub ram_bytes: i64 = 0,
+    /// The largest disk it can have.
+    pub disk_quota_bytes: i64 = 0,
+    /// Where it is offered.
+    pub regions: Vec<str> = [],
+}
+
+/// The machine types there are. Custom ones, such as `db-custom-2-7680`, may not be among them.
+pub fn Client.tiers(c: Client) -> Vec<Tier> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<Tier> = []
+    for j in from_json<TierList>(read(c, "projects/${c.project}/tiers")?)?.items {
+        out.push(Tier { name: j.tier.clone(), ram_bytes: auth.internal.number(j.RAM), disk_quota_bytes: auth.internal.number(j.DiskQuota), regions: j.r#region.clone() })
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct TierList { items: Vec<TierJson> = [] }
+
+@derive(std.Json)
+priv struct TierJson { tier: str = "", RAM: str = "", DiskQuota: str = "", r#region: Vec<str> = [] }
+
+// ---- Requests ----------------------------------------------------------------------------
+
+/// The path of an instance, or of something in it.
+priv fn instance_path(c: Client, instance: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(instance, "instance")?
+    "projects/${c.project}/instances/$instance"
+}
+
+priv fn read(c: Client, path: str) -> str needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { c.rest.call(.Get, path, "", true)? }
+
+/// Starts a change. Cloud SQL cannot tell when it gets one twice, so one whose fate is unknown is
+/// not repeated.
+priv fn change(c: Client, method: http.Method, path: str, body: str = "") -> Operation from { c } needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    operation_from(c, c.rest.call(method, path, body, false)?)?
+}
+
+@derive(std.Json)
+priv struct PageHead { nextPageToken: str = "" }
+
+/// Every page of a list, as JSON.
+priv fn pages(c: Client, path: str, filter: str = "", instance: str = "") -> Vec<str> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<str> = []
+    let token: str = ""
+    loop {
+        let query: str = auth.internal.query_string([("filter", filter.clone()), ("instance", instance.clone()), ("pageToken", token.clone())])
+        let text: str = read(c, "$path$query")?
+        token = from_json<PageHead>(text)?.nextPageToken.clone()
+        out.push(text)
+        if token.len() == 0 { return out }
+    }
+}
+
+// ---- JSON --------------------------------------------------------------------------------
+
+priv fn from_json<T: std.Json>(text: str) -> T fails { grpc.Status } {
+    try { std.json.decode<T>(text)? } catch { err => fail bad_reply(err.format()) }
+}
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("Cloud SQL sent an invalid reply: $what") }
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }

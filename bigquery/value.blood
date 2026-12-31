@@ -1,0 +1,287 @@
+/// The values a column can hold.
+namespace bigquery
+
+/// One value, for writing, for query parameters and in results. To read a column as an ordinary
+/// Blood type, use [[Row.column]].
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    String(str),
+    Bytes(Vec<u8>),
+    /// To the microsecond. Only years 1677 to 2262 fit.
+    Timestamp(std.time.Timestamp),
+    Date(std.time.Date),
+    /// Such as `13:04:05.5`.
+    Time(str),
+    /// A date and time in no particular time zone, such as `2026-01-02T13:04:05`.
+    Datetime(str),
+    /// A decimal number as text, such as `12.50`.
+    Numeric(str),
+    /// As `Numeric`, with more digits.
+    BigNumeric(str),
+    /// A JSON document as text.
+    Json(str),
+    /// Well-known text, such as `POINT(1 2)`.
+    Geography(str),
+    /// Such as `1-2 3 4:5:6`.
+    Interval(str),
+    /// Such as `[2026-01-01, 2026-02-01)`.
+    Range(str),
+    /// Elements of one type. BigQuery stores an empty one and `NULL` alike.
+    Array(Vec<Value>),
+    /// Field names and values.
+    Struct(Vec<(str, Value)>),
+}
+
+/// Types a column can be read as. `Option<T>` also accepts `NULL`, which is otherwise an error.
+pub trait FromValue {
+    fn from_value(v: Value) -> Self fails { grpc.Status }
+    /// Reads a whole `REPEATED` column. Write it as `bigquery.array_from_value(v)?`.
+    fn list_from_value(v: Value) -> Vec<Self> fails { grpc.Status }
+}
+
+/// Reads an array element by element.
+pub fn array_from_value<T: FromValue>(v: Value) -> Vec<T> fails { grpc.Status } {
+    let .Array(items) = v else { fail wrong_type(v, "an array") }
+    let out: Vec<T> = []
+    for x in items { out.push(T.from_value(x)?) }
+    out
+}
+
+impl FromValue for bool {
+    fn from_value(v: Value) -> bool fails { grpc.Status } { if v is .Bool(x) { x } else { fail wrong_type(v, "a bool") } }
+    fn list_from_value(v: Value) -> Vec<bool> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for i64 {
+    fn from_value(v: Value) -> i64 fails { grpc.Status } { if v is .Int64(x) { x } else { fail wrong_type(v, "an i64") } }
+    fn list_from_value(v: Value) -> Vec<i64> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for f64 {
+    fn from_value(v: Value) -> f64 fails { grpc.Status } { if v is .Float64(x) { x } else { fail wrong_type(v, "an f64") } }
+    fn list_from_value(v: Value) -> Vec<f64> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for std.time.Timestamp {
+    fn from_value(v: Value) -> std.time.Timestamp fails { grpc.Status } { if v is .Timestamp(x) { x } else { fail wrong_type(v, "a time") } }
+    fn list_from_value(v: Value) -> Vec<std.time.Timestamp> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for std.time.Date {
+    fn from_value(v: Value) -> std.time.Date fails { grpc.Status } { if v is .Date(x) { x } else { fail wrong_type(v, "a date") } }
+    fn list_from_value(v: Value) -> Vec<std.time.Date> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl FromValue for str {
+    fn from_value(v: Value) -> str fails { grpc.Status } {
+        match v {
+            .String(x) | .Numeric(x) | .BigNumeric(x) | .Json(x) | .Time(x) | .Datetime(x) | .Geography(x) | .Interval(x) | .Range(x) => x.clone(),
+            _ => fail wrong_type(v, "a str"),
+        }
+    }
+    fn list_from_value(v: Value) -> Vec<str> fails { grpc.Status } { array_from_value(v)? }
+}
+
+/// Only so that `BYTES` can be read as `Vec<u8>`; no column holds a single byte.
+impl FromValue for u8 {
+    fn from_value(v: Value) -> u8 fails { grpc.Status } { fail wrong_type(v, "a u8") }
+    fn list_from_value(v: Value) -> Vec<u8> fails { grpc.Status } {
+        let .Bytes(x) = v else { fail wrong_type(v, "bytes") }
+        x.clone()
+    }
+}
+
+impl FromValue for Value {
+    fn from_value(v: Value) -> Value fails { grpc.Status } { v.clone() }
+    fn list_from_value(v: Value) -> Vec<Value> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(v: Value) -> Option<T> fails { grpc.Status } {
+        if v is .Null { .None } else { .Some(T.from_value(v)?) }
+    }
+    fn list_from_value(v: Value) -> Vec<Option<T>> fails { grpc.Status } { array_from_value(v)? }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(v: Value) -> Vec<T> fails { grpc.Status } { T.list_from_value(v)? }
+    fn list_from_value(v: Value) -> Vec<Vec<T>> fails { grpc.Status } { array_from_value(v)? }
+}
+
+/// The type's name in SQL.
+priv fn type_name(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(_) => "BOOL",
+        .Int64(_) => "INT64",
+        .Float64(_) => "FLOAT64",
+        .String(_) => "STRING",
+        .Bytes(_) => "BYTES",
+        .Timestamp(_) => "TIMESTAMP",
+        .Date(_) => "DATE",
+        .Time(_) => "TIME",
+        .Datetime(_) => "DATETIME",
+        .Numeric(_) => "NUMERIC",
+        .BigNumeric(_) => "BIGNUMERIC",
+        .Json(_) => "JSON",
+        .Geography(_) => "GEOGRAPHY",
+        .Interval(_) => "INTERVAL",
+        .Range(_) => "RANGE",
+        .Array(_) => "ARRAY",
+        .Struct(_) => "STRUCT",
+    }
+}
+
+priv fn wrong_type(v: Value, wanted: str) -> grpc.Status {
+    if v is .Null { return invalid("the value is NULL; read it as an Option") }
+    invalid("a ${type_name(v)} cannot be read as $wanted")
+}
+
+// ---- To BigQuery -------------------------------------------------------------------------
+
+/// The text BigQuery takes for a value that is not an array or a struct.
+priv fn value_text(v: Value) -> str {
+    match v {
+        .Bool(x) => if x { "true" } else { "false" },
+        .Int64(x) => "$x",
+        .Float64(x) => if x.is_nan() { "NaN" } else if x == std.f64.INFINITY { "Infinity" } else if x == -std.f64.INFINITY { "-Infinity" } else { "$x" },
+        .Bytes(x) => std.enc.base64_str(x.view_of(), .Standard),
+        .Timestamp(t) => {
+            // More digits than BigQuery keeps would be refused.
+            let part: i64 = ((t.ns % 1_000) + 1_000) % 1_000
+            std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - part })
+        },
+        .Date(d) => std.time.format_date(d),
+        .String(x) | .Time(x) | .Datetime(x) | .Numeric(x) | .BigNumeric(x) | .Json(x) | .Geography(x) | .Interval(x) | .Range(x) => x.clone(),
+        .Null | .Array(_) | .Struct(_) => "",
+    }
+}
+
+/// A value as a row's JSON has it.
+priv fn cell_json(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for x in items { parts.push(cell_json(x)) }
+            array(parts.view_of())
+        },
+        .Struct(fields) => row_json(fields.view_of()),
+        _ => quoted(value_text(v)),
+    }
+}
+
+priv fn row_json(row: [(str, Value)]) -> str {
+    let parts: Vec<(str, str)> = []
+    for f in row { parts.push((f.0.clone(), cell_json(f.1))) }
+    object(parts.view_of())
+}
+
+/// The type of a query parameter. `kind`, such as `INT64` or `ARRAY<STRING>`, decides where the
+/// value cannot.
+priv fn param_type(v: Value, kind: str) -> str fails { grpc.Status } {
+    if kind.starts_with("ARRAY<") && kind.ends_with(">") {
+        return object([("type", quoted("ARRAY")), ("arrayType", param_type(.Null, kind["ARRAY<".len()..kind.len() - 1])?)])
+    }
+    if kind.len() > 0 {
+        if kind.contains("<") { fail invalid("\"$kind\" is not supported as the type of a parameter") }
+        return object([("type", quoted(kind))])
+    }
+    match v {
+        .Null => fail invalid("a NULL parameter needs its type in `kind`, such as INT64"),
+        .Array(items) => {
+            for x in items { if !(x is .Null) { return object([("type", quoted("ARRAY")), ("arrayType", param_type(x, "")?)]) } }
+            fail invalid("an empty array parameter needs its type in `kind`, such as ARRAY<INT64>")
+        },
+        .Struct(fields) => {
+            let types: Vec<str> = []
+            for f in fields { types.push(object([("name", quoted(f.0)), ("type", param_type(f.1, "")?)])) }
+            object([("type", quoted("STRUCT")), ("structTypes", array(types.view_of()))])
+        },
+        _ => object([("type", quoted(type_name(v)))]),
+    }
+}
+
+priv fn param_value(v: Value) -> str {
+    match v {
+        .Null => object([("value", "null")]),
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for x in items { parts.push(param_value(x)) }
+            object([("arrayValues", array(parts.view_of()))])
+        },
+        .Struct(fields) => {
+            let parts: Vec<(str, str)> = []
+            for f in fields { parts.push((f.0.clone(), param_value(f.1))) }
+            object([("structValues", object(parts.view_of()))])
+        },
+        _ => object([("value", quoted(value_text(v)))]),
+    }
+}
+
+// ---- From BigQuery -----------------------------------------------------------------------
+
+/// Reads `{"f":[{"v":..},..]}`.
+priv fn cells(fields: [FieldSchema], at: std.json.Cursor) -> Vec<Value> fails { grpc.Status, std.json.Bad } {
+    let list = at.field("f")?
+    let out: Vec<Value> = []
+    while list.next_elem()? is .Some(cell) {
+        if out.len() >= fields.len() { fail bad_reply("a row with too many columns") }
+        out.push(cell_value(fields[out.len()], cell.field("v")?, fields[out.len()].repeated)?)
+    }
+    if out.len() != fields.len() { fail bad_reply("a row with too few columns") }
+    out
+}
+
+priv fn cell_value(field: FieldSchema, at: std.json.Cursor, repeated: bool) -> Value fails { grpc.Status, std.json.Bad } {
+    if at.kind()? is .Null { return if repeated { .Array([]) } else { .Null } }
+    if repeated {
+        let list = at
+        let out: Vec<Value> = []
+        while list.next_elem()? is .Some(x) { out.push(cell_value(field, x.field("v")?, false)?) }
+        return .Array(out)
+    }
+    if field.type == "STRUCT" {
+        let parts: Vec<Value> = cells(field.fields.view_of(), at)?
+        let out: Vec<(str, Value)> = []
+        for i in 0..parts.len() { out.push((field.fields[i].name.clone(), parts[i].clone())) }
+        return .Struct(out)
+    }
+    value_from_text(field.type, at.as_str()?)?
+}
+
+priv fn value_from_text(kind: str, text: str) -> Value fails { grpc.Status } {
+    try {
+        match kind {
+            "BOOL" => .Bool(text == "true" || text == "TRUE"),
+            "INT64" => .Int64(std.text.parse_i64(text)?),
+            "FLOAT64" => .Float64(match text {
+                "NaN" => std.f64.NAN,
+                "Infinity" | "INF" | "+Infinity" => std.f64.INFINITY,
+                "-Infinity" | "-INF" => -std.f64.INFINITY,
+                _ => std.num.parse_f64(text)?,
+            }),
+            "BYTES" => .Bytes(std.enc.base64_decode_vec(text, .Standard)?),
+            "TIMESTAMP" => .Timestamp(std.time.Timestamp { ns: micros_to_ns(std.text.parse_i64(text)?)? }),
+            "DATE" => .Date(std.time.parse_date(text)?),
+            "TIME" => .Time(text.clone()),
+            "DATETIME" => .Datetime(text.clone()),
+            "NUMERIC" => .Numeric(text.clone()),
+            "BIGNUMERIC" => .BigNumeric(text.clone()),
+            "JSON" => .Json(text.clone()),
+            "GEOGRAPHY" => .Geography(text.clone()),
+            "INTERVAL" => .Interval(text.clone()),
+            "RANGE" => .Range(text.clone()),
+            _ => .String(text.clone()),
+        }
+    } catch { _ => fail grpc.Status.out_of_range("the $kind \"$text\" cannot be represented") }
+}
+
+priv fn micros_to_ns(us: i64) -> i64 fails { grpc.Status } {
+    if us > 9_223_372_036_854_775 || us < -9_223_372_036_854_775 { fail grpc.Status.out_of_range("the time does not fit") }
+    us * 1_000
+}

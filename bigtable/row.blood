@@ -1,0 +1,145 @@
+/// Rows, and putting them together from the pieces the server streams.
+namespace bigtable
+
+/// One row's cells, grouped by family, then column, with the newest cell of a column first.
+@derive(std.Eq, std.Show)
+pub struct Row {
+    pub key: Vec<u8>,
+    pub items: Vec<ReadItem> = [],
+}
+
+/// One cell.
+@derive(std.Eq, std.Show)
+pub struct ReadItem {
+    pub family: str,
+    /// The column's name within its family.
+    pub column: Vec<u8>,
+    pub timestamp: Timestamp,
+    pub value: Vec<u8>,
+    /// Labels added by [[label_filter]].
+    pub labels: Vec<str> = [],
+}
+
+/// The newest value in `family:column`.
+pub fn Row.value(r: Row, family: str, column: [u8]) -> Option<[u8]> from { r } {
+    for i in 0..r.items.len() {
+        if r.items[i].family == family && std.bytes.eq(r.items[i].column.view_of(), column) {
+            return .Some(r.items[i].value.view_of())
+        }
+    }
+    .None
+}
+
+/// Every cell in `family`.
+pub fn Row.family(r: Row, family: str) -> Vec<ReadItem> {
+    let out: Vec<ReadItem> = []
+    for item in r.items { if item.family == family { out.push(item.clone()) } }
+    out
+}
+
+/// The key as text, with any bytes that are not UTF-8 replaced.
+pub fn Row.key_text(r: Row) -> str { std.text.from_utf8_lossy(r.key.view_of()) }
+
+priv fn row_from_proto(move pb: googleapis.bigtable.v2.Row) -> Row {
+    let row = Row { key: pb.key.clone() }
+    for f in pb.families {
+        for c in f.columns {
+            for cell in c.cells {
+                row.items.push(ReadItem {
+                    family: f.name.clone(),
+                    column: c.qualifier.clone(),
+                    timestamp: Timestamp { micros: cell.timestamp_micros },
+                    value: cell.value.clone(),
+                    labels: cell.labels.clone(),
+                })
+            }
+        }
+    }
+    row
+}
+
+@derive(Copy, std.Eq)
+priv enum ReadState { BetweenRows, InRow, InCell }
+
+/// Assembles rows from the chunks of a `ReadRows` reply, refusing sequences the protocol
+/// forbids. Follows the state machine in Google's own clients.
+priv struct ChunkReader {
+    reversed: bool,
+    state: ReadState = .BetweenRows,
+    row: Row = Row { key: [] },
+    cell: ReadItem = ReadItem { family: "", column: [], timestamp: Timestamp { micros: 0 }, value: [] },
+    /// The last row finished or skipped, for checking order and for resuming.
+    last_key: Vec<u8> = [],
+}
+
+/// Takes one chunk, returning a row when the chunk completes one.
+priv fn chunk_process(mut r: ChunkReader, mut c: googleapis.bigtable.v2.ReadRowsResponse_CellChunk) -> Option<Row> fails { grpc.Status } {
+    let reset: bool = c.row_status is .Some(.ResetRow(true))
+    let commit: bool = c.row_status is .Some(.CommitRow(true))
+    let named: bool = c.row_key.len() > 0 || c.family_name is .Some(_) || c.qualifier is .Some(_) || c.timestamp_micros != 0
+    if r.state is .BetweenRows {
+        if reset { fail bad_chunk("a reset between rows") }
+        if c.row_key.len() == 0 || c.family_name is .None || c.qualifier is .None { fail bad_chunk("a new row without a key, family or column") }
+        r.check_order(c.row_key.view_of())?
+        r.row = Row { key: std.mem.take(mut c.row_key) }
+    } else {
+        if reset {
+            if named || c.value.len() > 0 || c.value_size != 0 || c.labels.len() > 0 { fail bad_chunk("a reset with other fields") }
+            r.state = .BetweenRows
+            return .None
+        }
+        if r.state is .InCell && named { fail bad_chunk("a new cell inside a split value") }
+        if c.row_key.len() > 0 && c.row_key != r.row.key { fail bad_chunk("a new key inside a row") }
+        if c.family_name is .Some(_) && c.qualifier is .None { fail bad_chunk("a family without a column") }
+    }
+    if commit && c.value_size > 0 { fail bad_chunk("the end of a row inside a split value") }
+
+    if !(r.state is .InCell) {
+        if c.family_name is .Some(f) { r.cell.family = f.value.clone() }
+        if c.qualifier is .Some(q) { r.cell.column = q.value.clone() }
+        r.cell.timestamp = Timestamp { micros: c.timestamp_micros }
+        r.cell.labels = std.mem.take(mut c.labels)
+        r.cell.value = std.mem.take(mut c.value)
+    } else {
+        r.cell.value.push_bytes(c.value.view_of())
+    }
+    if c.value_size > 0 {
+        r.state = .InCell
+        return .None
+    }
+    r.row.items.push(ReadItem {
+        family: r.cell.family.clone(),
+        column: r.cell.column.clone(),
+        timestamp: r.cell.timestamp,
+        value: std.mem.take(mut r.cell.value),
+        labels: std.mem.take(mut r.cell.labels),
+    })
+    if !commit {
+        r.state = .InRow
+        return .None
+    }
+    r.state = .BetweenRows
+    r.last_key = r.row.key.clone()
+    .Some(std.mem.replace(mut r.row, Row { key: [] }))
+}
+
+/// Notes that the server has passed `key` without finding a matching row there.
+priv fn chunk_skip_to(mut r: ChunkReader, key: [u8]) fails { grpc.Status } {
+    if key.len() == 0 { return }
+    if !(r.state is .BetweenRows) { fail bad_chunk("a scan position inside a row") }
+    r.check_order(key)?
+    r.last_key = key.to_vec()
+}
+
+/// Checks that the reply did not stop inside a row.
+priv fn chunk_finish(r: ChunkReader) fails { grpc.Status } {
+    if !(r.state is .BetweenRows) { fail bad_chunk("an unfinished row") }
+}
+
+priv fn ChunkReader.check_order(r: ChunkReader, key: [u8]) fails { grpc.Status } {
+    if r.last_key.len() == 0 { return }
+    let want: std.Ordering = if r.reversed { .Less } else { .Greater }
+    if std.bytes.cmp(key, r.last_key.view_of()) != want { fail bad_chunk("rows out of order") }
+}
+
+priv fn bad_chunk(what: str) -> grpc.Status { grpc.Status.internal("the server sent an invalid reply: $what") }

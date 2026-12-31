@@ -1,0 +1,503 @@
+/// Objects, with their attributes, listing, deleting, copying and joining. For their contents see
+/// [[Reader]] and [[Writer]].
+namespace storage
+
+/// One object. Costs nothing to make; whether it exists shows on first use.
+pub struct ObjectHandle {
+    priv client: view Client,
+    priv bucket: str,
+    priv name: str,
+    priv gen: Option<i64>,
+    priv conds: Conditions,
+}
+
+/// The object called `name`, such as `photos/cat.jpg`.
+pub fn BucketHandle.object(b: BucketHandle, name: str) -> ObjectHandle {
+    ObjectHandle { client: b.client, bucket: b.name.clone(), name: name.clone(), gen: .None, conds: Conditions {} }
+}
+
+pub fn ObjectHandle.bucket_name(o: ObjectHandle) -> str { o.bucket.clone() }
+
+pub fn ObjectHandle.object_name(o: ObjectHandle) -> str { o.name.clone() }
+
+/// A copy for keeping in another struct.
+priv fn same_object(o: ObjectHandle) -> ObjectHandle {
+    ObjectHandle { client: o.client, bucket: o.bucket.clone(), name: o.name.clone(), gen: o.gen, conds: o.conds.clone() }
+}
+
+/// One version of the object, by its [[ObjectAttrs]] `generation`, instead of the live one.
+pub fn ObjectHandle.generation(o: ObjectHandle, generation: i64) -> ObjectHandle {
+    ObjectHandle { client: o.client, bucket: o.bucket.clone(), name: o.name.clone(), gen: .Some(generation), conds: o.conds.clone() }
+}
+
+/// What must hold for a call to go ahead; otherwise it fails with `.FailedPrecondition`, or, when
+/// reading, `.Aborted` if a `not_match` condition fails.
+///
+/// A write with `generation_match` or `does_not_exist` cannot overwrite someone else's change,
+/// and can be repeated safely after a temporary error.
+@derive(std.Eq, std.Show)
+pub struct Conditions {
+    /// The live version must be this one.
+    pub generation_match: Option<i64> = .None,
+    pub generation_not_match: Option<i64> = .None,
+    /// There must be no live version.
+    pub does_not_exist: bool = false,
+    /// The attributes must not have changed since this [[ObjectAttrs]] `metageneration`.
+    pub metageneration_match: Option<i64> = .None,
+    pub metageneration_not_match: Option<i64> = .None,
+}
+
+/// The same object, with conditions on every call.
+pub fn ObjectHandle.with_conditions(o: ObjectHandle, conds: Conditions) -> ObjectHandle {
+    ObjectHandle { client: o.client, bucket: o.bucket.clone(), name: o.name.clone(), gen: o.gen, conds: conds.clone() }
+}
+
+/// An object's attributes. A [[Writer]], [[Copier]] or [[Composer]] uses those marked "settable".
+@derive(std.Eq, std.Show)
+pub struct ObjectAttrs {
+    pub bucket: str = "",
+    pub name: str = "",
+    /// In a listing with a delimiter, a "folder" such as `photos/`. Everything else is then empty.
+    pub prefix: str = "",
+    /// Settable. Such as `image/jpeg`.
+    pub content_type: str = "",
+    /// Settable.
+    pub content_language: str = "",
+    /// Settable. Such as `gzip`. The contents are always returned as they are stored.
+    pub content_encoding: str = "",
+    /// Settable.
+    pub content_disposition: str = "",
+    /// Settable. Such as `public, max-age=3600`.
+    pub cache_control: str = "",
+    /// Settable. Your own keys and values, sorted by key.
+    pub metadata: Vec<(str, str)> = [],
+    /// Settable. `STANDARD`, `NEARLINE`, `COLDLINE` or `ARCHIVE`; by default the bucket's.
+    pub storage_class: str = "",
+    /// Settable. A time of your own, for lifecycle rules.
+    pub custom_time: Option<std.time.Timestamp> = .None,
+    /// Settable. While either hold is on, the object cannot be deleted or replaced.
+    pub event_based_hold: bool = false,
+    /// Settable.
+    pub temporary_hold: bool = false,
+    /// Settable. The Cloud KMS key that encrypts the object.
+    pub kms_key_name: str = "",
+    /// Length in bytes.
+    pub size: u64 = 0,
+    pub crc32c: u32 = 0,
+    /// Empty for objects joined by [[Composer]].
+    pub md5: Vec<u8> = [],
+    /// Names this version of the contents.
+    pub generation: i64 = 0,
+    /// Changes whenever the attributes do.
+    pub metageneration: i64 = 0,
+    pub etag: str = "",
+    /// How many objects were joined to make this one; zero if it was not joined.
+    pub component_count: i32 = 0,
+    pub created: Option<std.time.Timestamp> = .None,
+    pub updated: Option<std.time.Timestamp> = .None,
+    /// When this version stopped being the live one.
+    pub deleted: Option<std.time.Timestamp> = .None,
+}
+
+/// Changes for [[ObjectHandle.update]]. Anything left as `.None` stays as it is; an empty string
+/// clears it.
+@derive(std.Eq, std.Show)
+pub struct ObjectAttrsToUpdate {
+    pub content_type: Option<str> = .None,
+    pub content_language: Option<str> = .None,
+    pub content_encoding: Option<str> = .None,
+    pub content_disposition: Option<str> = .None,
+    pub cache_control: Option<str> = .None,
+    /// Adds or changes these keys and leaves others. An empty list removes every key.
+    pub metadata: Option<Vec<(str, str)>> = .None,
+    /// Can be set or moved later, but never cleared or moved earlier.
+    pub custom_time: Option<std.time.Timestamp> = .None,
+    pub event_based_hold: Option<bool> = .None,
+    pub temporary_hold: Option<bool> = .None,
+}
+
+pub fn ObjectHandle.attrs(o: ObjectHandle) -> ObjectAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_object(o)?
+    let m = generation_conditions(o.conds)?
+    let request = googleapis.storage.v2.GetObjectRequest {
+        bucket: bucket_path(o.bucket),
+        object: o.name.clone(),
+        generation: o.gen ?? 0,
+        if_generation_match: m.0,
+        if_generation_not_match: m.1,
+        if_metageneration_match: o.conds.metageneration_match,
+        if_metageneration_not_match: o.conds.metageneration_not_match,
+        read_mask: mask(["*"]),
+    }
+    object_reply(call(o.client, "GetObject", request.encode().view_of(), bucket_routing(o.bucket), true)?)?
+}
+
+/// Changes some attributes and returns them all. Repeated after temporary errors only with a
+/// `metageneration_match` condition.
+pub fn ObjectHandle.update(o: ObjectHandle, changes: ObjectAttrsToUpdate) -> ObjectAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_object(o)?
+    let pb = googleapis.storage.v2.Object { bucket: bucket_path(o.bucket), name: o.name.clone(), generation: o.gen ?? 0 }
+    let paths: Vec<str> = []
+    if changes.content_type is .Some(x) { pb.content_type = x.clone(); paths.push("content_type") }
+    if changes.content_language is .Some(x) { pb.content_language = x.clone(); paths.push("content_language") }
+    if changes.content_encoding is .Some(x) { pb.content_encoding = x.clone(); paths.push("content_encoding") }
+    if changes.content_disposition is .Some(x) { pb.content_disposition = x.clone(); paths.push("content_disposition") }
+    if changes.cache_control is .Some(x) { pb.cache_control = x.clone(); paths.push("cache_control") }
+    if changes.custom_time is .Some(x) { pb.custom_time = .Some(time_to_proto(x)); paths.push("custom_time") }
+    if changes.event_based_hold is .Some(x) { pb.event_based_hold = .Some(x); paths.push("event_based_hold") }
+    if changes.temporary_hold is .Some(x) { pb.temporary_hold = x; paths.push("temporary_hold") }
+    if changes.metadata is .Some(entries) {
+        if entries.len() == 0 { paths.push("metadata") }
+        for e in entries {
+            pb.metadata.push(googleapis.storage.v2.Object_MetadataEntry { key: e.0.clone(), value: e.1.clone() })
+            paths.push("metadata.${e.0}")
+        }
+    }
+    if paths.len() == 0 { return o.attrs()? }
+
+    let m = generation_conditions(o.conds)?
+    let request = googleapis.storage.v2.UpdateObjectRequest {
+        object: .Some(pb),
+        if_generation_match: m.0,
+        if_generation_not_match: m.1,
+        if_metageneration_match: o.conds.metageneration_match,
+        if_metageneration_not_match: o.conds.metageneration_not_match,
+        update_mask: mask(move paths),
+    }
+    let repeatable: bool = o.conds.metageneration_match is .Some(_)
+    object_reply(call(o.client, "UpdateObject", request.encode().view_of(), bucket_routing(o.bucket), repeatable)?)?
+}
+
+/// Deletes the live version, or the one chosen with [[ObjectHandle.generation]]. Repeated after
+/// temporary errors only with a generation or a `generation_match` condition; otherwise a repeat
+/// could delete a newer object.
+pub fn ObjectHandle.delete(o: ObjectHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_object(o)?
+    let m = generation_conditions(o.conds)?
+    let request = googleapis.storage.v2.DeleteObjectRequest {
+        bucket: bucket_path(o.bucket),
+        object: o.name.clone(),
+        generation: o.gen ?? 0,
+        if_generation_match: m.0,
+        if_generation_not_match: m.1,
+        if_metageneration_match: o.conds.metageneration_match,
+        if_metageneration_not_match: o.conds.metageneration_not_match,
+    }
+    let repeatable: bool = o.gen is .Some(_) || o.conds.generation_match is .Some(_)
+    let _ = call(o.client, "DeleteObject", request.encode().view_of(), bucket_routing(o.bucket), repeatable)?
+}
+
+/// Where [[ObjectHandle.move_to]] puts an object, and what must hold there.
+@derive(std.Eq, std.Show)
+pub struct MoveObjectDestination {
+    pub object: str,
+    pub conditions: Conditions = Conditions {},
+}
+
+/// Renames the object within its bucket, in one step.
+pub fn ObjectHandle.move_to(o: ObjectHandle, destination: MoveObjectDestination) -> ObjectAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_object(o)?
+    if o.gen is .Some(_) { fail invalid("only the live version can be moved; use a generation_match condition") }
+    check_name(destination.object)?
+    let from = generation_conditions(o.conds)?
+    let to = generation_conditions(destination.conditions)?
+    let request = googleapis.storage.v2.MoveObjectRequest {
+        bucket: bucket_path(o.bucket),
+        source_object: o.name.clone(),
+        destination_object: destination.object.clone(),
+        if_source_generation_match: from.0,
+        if_source_generation_not_match: from.1,
+        if_source_metageneration_match: o.conds.metageneration_match,
+        if_source_metageneration_not_match: o.conds.metageneration_not_match,
+        if_generation_match: to.0,
+        if_generation_not_match: to.1,
+        if_metageneration_match: destination.conditions.metageneration_match,
+        if_metageneration_not_match: destination.conditions.metageneration_not_match,
+    }
+    object_reply(call(o.client, "MoveObject", request.encode().view_of(), bucket_routing(o.bucket), true)?)?
+}
+
+// ---- Copying and joining -----------------------------------------------------------------
+
+/// Copies an object, without downloading it. Made by [[ObjectHandle.copier_from]].
+pub struct Copier {
+    /// Settable attributes for the copy. If none are set, it keeps the original's; if any are,
+    /// it has only those.
+    pub attrs: ObjectAttrs,
+    /// Such as `publicRead`.
+    pub predefined_acl: str = "",
+    priv dst: ObjectHandle,
+    priv src: ObjectHandle,
+}
+
+/// Prepares to copy `src` over `dst`; [[Copier.run]] does it.
+pub fn ObjectHandle.copier_from(dst: ObjectHandle, src: ObjectHandle) -> Copier {
+    Copier { attrs: ObjectAttrs {}, dst: same_object(dst), src: same_object(src) }
+}
+
+/// Copies the object and returns the copy's attributes. Repeated after temporary errors only
+/// with a `generation_match` or `does_not_exist` condition on the destination.
+pub fn Copier.run(c: Copier) -> ObjectAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_target(c.dst)?
+    check_object(c.src)?
+    let to = generation_conditions(c.dst.conds)?
+    let from = generation_conditions(c.src.conds)?
+    let request = googleapis.storage.v2.RewriteObjectRequest {
+        destination_name: c.dst.name.clone(),
+        destination_bucket: bucket_path(c.dst.bucket),
+        destination_kms_key: c.attrs.kms_key_name.clone(),
+        destination_predefined_acl: c.predefined_acl.clone(),
+        source_bucket: bucket_path(c.src.bucket),
+        source_object: c.src.name.clone(),
+        source_generation: c.src.gen ?? 0,
+        if_generation_match: to.0,
+        if_generation_not_match: to.1,
+        if_metageneration_match: c.dst.conds.metageneration_match,
+        if_metageneration_not_match: c.dst.conds.metageneration_not_match,
+        if_source_generation_match: from.0,
+        if_source_generation_not_match: from.1,
+        if_source_metageneration_match: c.src.conds.metageneration_match,
+        if_source_metageneration_not_match: c.src.conds.metageneration_not_match,
+    }
+    let wanted = object_to_proto(c.attrs)
+    if wanted != (googleapis.storage.v2.Object {}) { request.destination = .Some(wanted) }
+    let params: str = "${routing("source_bucket", bucket_path(c.src.bucket))}&${bucket_routing(c.dst.bucket)}"
+    // Google copies large objects between places a piece at a time.
+    loop {
+        let bytes: Vec<u8> = call(c.dst.client, "RewriteObject", request.encode().view_of(), params, repeatable_write(c.dst.conds))?
+        let reply = decoded(try googleapis.storage.v2.RewriteResponse.decode(bytes.view_of(), wire_limits()))?
+        if reply.done {
+            let .Some(pb) = reply.resource else { fail bad_reply("no object") }
+            return object_from_proto(pb)
+        }
+        if reply.rewrite_token.len() == 0 { fail bad_reply("no rewrite token") }
+        request.rewrite_token = reply.rewrite_token.clone()
+    }
+}
+
+/// Joins objects end to end, without downloading them. Made by [[ObjectHandle.composer_from]].
+pub struct Composer {
+    /// Settable attributes for the new object.
+    pub attrs: ObjectAttrs,
+    /// Such as `publicRead`.
+    pub predefined_acl: str = "",
+    /// Deletes the sources once they are joined.
+    pub delete_source_objects: bool = false,
+    priv dst: ObjectHandle,
+    priv srcs: Vec<Source>,
+}
+
+priv struct Source { bucket: str, name: str, gen: Option<i64>, conds: Conditions }
+
+/// Prepares to join `srcs`, up to 32 objects in `dst`'s bucket, into `dst`; [[Composer.run]] does
+/// it. `dst` may be one of them, to append to it.
+pub fn ObjectHandle.composer_from(dst: ObjectHandle, srcs: [ObjectHandle]) -> Composer {
+    let sources: Vec<Source> = []
+    for s in srcs { sources.push(Source { bucket: s.bucket.clone(), name: s.name.clone(), gen: s.gen, conds: s.conds.clone() }) }
+    Composer { attrs: ObjectAttrs {}, dst: same_object(dst), srcs: sources }
+}
+
+/// Joins the objects and returns the new one's attributes. Repeated after temporary errors only
+/// with a `generation_match` or `does_not_exist` condition on the destination.
+pub fn Composer.run(c: Composer) -> ObjectAttrs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_target(c.dst)?
+    if c.srcs.len() == 0 { fail invalid("there is nothing to join") }
+    if c.dst.conds.generation_not_match is .Some(_) || c.dst.conds.metageneration_not_match is .Some(_) {
+        fail invalid("Google does not support not_match conditions when joining objects")
+    }
+    let wanted = object_to_proto(c.attrs)
+    wanted.bucket = bucket_path(c.dst.bucket)
+    wanted.name = c.dst.name.clone()
+    // The key has its own place in the request.
+    wanted.kms_key = ""
+    let request = googleapis.storage.v2.ComposeObjectRequest {
+        destination: .Some(wanted),
+        destination_predefined_acl: c.predefined_acl.clone(),
+        if_generation_match: generation_conditions(c.dst.conds)?.0,
+        if_metageneration_match: c.dst.conds.metageneration_match,
+        kms_key: c.attrs.kms_key_name.clone(),
+    }
+    if c.delete_source_objects { request.delete_source_objects = .Some(true) }
+    for s in c.srcs {
+        check_name(s.name)?
+        if s.bucket != c.dst.bucket { fail invalid("\"${s.name}\" is in another bucket; all the objects must be in \"${c.dst.bucket}\"") }
+        if (Conditions { generation_match: s.conds.generation_match }) != s.conds {
+            fail invalid("Google supports only a generation_match condition on objects to be joined")
+        }
+        let source = googleapis.storage.v2.ComposeObjectRequest_SourceObject { name: s.name.clone(), generation: s.gen ?? 0 }
+        if s.conds.generation_match is .Some(g) {
+            source.object_preconditions = .Some(googleapis.storage.v2.ComposeObjectRequest_SourceObject_ObjectPreconditions { if_generation_match: .Some(g) })
+        }
+        request.source_objects.push(source)
+    }
+    object_reply(call(c.dst.client, "ComposeObject", request.encode().view_of(), bucket_routing(c.dst.bucket), repeatable_write(c.dst.conds))?)?
+}
+
+// ---- Listing -----------------------------------------------------------------------------
+
+/// Which objects [[BucketHandle.objects]] gives.
+@derive(std.Eq, std.Show)
+pub struct Query {
+    /// Only names that start with this.
+    pub prefix: str = "",
+    /// With `/`, lists one "folder". Names with a `/` after the prefix are grouped, and each group
+    /// is given once, as an [[ObjectAttrs]] with only `prefix` set.
+    pub delimiter: str = "",
+    /// Also gives objects whose names end with the delimiter, not only the group they belong to.
+    pub include_trailing_delimiter: bool = false,
+    /// Gives old versions as well.
+    pub versions: bool = false,
+    /// Only names at or after this.
+    pub start_offset: str = "",
+    /// Only names before this.
+    pub end_offset: str = "",
+    /// Only names that match this pattern, such as `**/*.jpg`.
+    pub match_glob: str = "",
+}
+
+/// Gives objects one at a time. Made by [[BucketHandle.objects]].
+pub struct ObjectIterator {
+    priv client: view Client,
+    priv bucket: str,
+    priv query: Query,
+    /// The current page, last first.
+    priv items: Vec<ObjectAttrs> = [],
+    priv page_token: str = "",
+    priv done: bool = false,
+}
+
+/// The bucket's objects, in order of name, as in `while objects.next()? is .Some(attrs) { .. }`.
+pub fn BucketHandle.objects(b: BucketHandle, query: Query = Query {}) -> ObjectIterator {
+    ObjectIterator { client: b.client, bucket: b.name.clone(), query: query.clone() }
+}
+
+/// The next object, or `.None` after the last.
+pub fn ObjectIterator.next(mut it: ObjectIterator) -> Option<ObjectAttrs>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_bucket(it.bucket)?
+    loop {
+        if it.items.try_pop() is .Some(found) { return .Some(found) }
+        if it.done { return .None }
+        let request = googleapis.storage.v2.ListObjectsRequest {
+            parent: bucket_path(it.bucket),
+            page_token: it.page_token.clone(),
+            prefix: it.query.prefix.clone(),
+            delimiter: it.query.delimiter.clone(),
+            include_trailing_delimiter: it.query.include_trailing_delimiter,
+            versions: it.query.versions,
+            lexicographic_start: it.query.start_offset.clone(),
+            lexicographic_end: it.query.end_offset.clone(),
+            match_glob: it.query.match_glob.clone(),
+            read_mask: mask(["*"]),
+        }
+        let bytes: Vec<u8> = call(it.client, "ListObjects", request.encode().view_of(), bucket_routing(it.bucket), true)?
+        let reply = decoded(try googleapis.storage.v2.ListObjectsResponse.decode(bytes.view_of(), wire_limits()))?
+        for pb in reply.objects { it.items.push(object_from_proto(pb)) }
+        for p in reply.prefixes { it.items.push(ObjectAttrs { prefix: p.clone() }) }
+        it.items.reverse()
+        it.done = reply.next_page_token.len() == 0
+        it.page_token = reply.next_page_token.clone()
+    }
+}
+
+// ---- Checks and conversions --------------------------------------------------------------
+
+priv fn check_object(o: ObjectHandle) fails { grpc.Status } {
+    check_bucket(o.bucket)?
+    check_name(o.name)?
+}
+
+priv fn check_name(name: str) fails { grpc.Status } {
+    if name.len() == 0 { fail invalid("the object name is empty") }
+    if name == "." || name == ".." { fail invalid("an object cannot be called \"$name\"") }
+}
+
+/// As [[check_object]], for an object about to be written.
+priv fn check_target(o: ObjectHandle) fails { grpc.Status } {
+    check_object(o)?
+    if o.gen is .Some(_) { fail invalid("an old version cannot be written to; use a generation_match condition") }
+}
+
+/// The `if_generation_match` and `if_generation_not_match` that `c` asks for.
+priv fn generation_conditions(c: Conditions) -> (Option<i64>, Option<i64>) fails { grpc.Status } {
+    let count: u64 = 0
+    if c.generation_match is .Some(_) { count += 1 }
+    if c.generation_not_match is .Some(_) { count += 1 }
+    if c.does_not_exist { count += 1 }
+    if count > 1 { fail invalid("give only one of generation_match, generation_not_match and does_not_exist") }
+    if c.metageneration_match is .Some(_) && c.metageneration_not_match is .Some(_) {
+        fail invalid("give only one of metageneration_match and metageneration_not_match")
+    }
+    // To Google, generation zero means "no live version".
+    (if c.does_not_exist { .Some(0) } else { c.generation_match }, c.generation_not_match)
+}
+
+/// Whether writing twice under these conditions does no more than writing once.
+priv fn repeatable_write(c: Conditions) -> bool { c.does_not_exist || c.generation_match is .Some(_) }
+
+priv fn object_reply(bytes: Vec<u8>) -> ObjectAttrs fails { grpc.Status } {
+    object_from_proto(decoded(try googleapis.storage.v2.Object.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// The settable attributes.
+priv fn object_to_proto(a: ObjectAttrs) -> googleapis.storage.v2.Object {
+    let pb = googleapis.storage.v2.Object {
+        content_type: a.content_type.clone(),
+        content_language: a.content_language.clone(),
+        content_encoding: a.content_encoding.clone(),
+        content_disposition: a.content_disposition.clone(),
+        cache_control: a.cache_control.clone(),
+        storage_class: a.storage_class.clone(),
+        temporary_hold: a.temporary_hold,
+        kms_key: a.kms_key_name.clone(),
+    }
+    if a.event_based_hold { pb.event_based_hold = .Some(true) }
+    if a.custom_time is .Some(t) { pb.custom_time = .Some(time_to_proto(t)) }
+    for e in a.metadata { pb.metadata.push(googleapis.storage.v2.Object_MetadataEntry { key: e.0.clone(), value: e.1.clone() }) }
+    pb
+}
+
+priv fn object_from_proto(pb: googleapis.storage.v2.Object) -> ObjectAttrs {
+    let out = ObjectAttrs {
+        bucket: short_name(pb.bucket),
+        name: pb.name.clone(),
+        content_type: pb.content_type.clone(),
+        content_language: pb.content_language.clone(),
+        content_encoding: pb.content_encoding.clone(),
+        content_disposition: pb.content_disposition.clone(),
+        cache_control: pb.cache_control.clone(),
+        storage_class: pb.storage_class.clone(),
+        custom_time: time_from_proto(pb.custom_time),
+        event_based_hold: pb.event_based_hold ?? false,
+        temporary_hold: pb.temporary_hold,
+        kms_key_name: pb.kms_key.clone(),
+        size: if pb.size > 0 { pb.size.to_u64() } else { 0 },
+        generation: pb.generation,
+        metageneration: pb.metageneration,
+        etag: pb.etag.clone(),
+        component_count: pb.component_count,
+        created: time_from_proto(pb.create_time),
+        updated: time_from_proto(pb.update_time),
+        deleted: time_from_proto(pb.delete_time),
+    }
+    if pb.checksums is .Some(sums) {
+        out.crc32c = sums.crc32c ?? 0
+        out.md5 = sums.md5_hash.clone()
+    }
+    for e in pb.metadata { out.metadata.push((e.key.clone(), e.value.clone())) }
+    out.metadata.sort()
+    out
+}

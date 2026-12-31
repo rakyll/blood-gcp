@@ -1,0 +1,128 @@
+/// Cloud Logging, for writing log entries, and finding them again.
+///
+/// Every error is a [[grpc.Status]].
+namespace logging
+
+priv const HOST: str = "logging.googleapis.com"
+priv const LOGS: str = "/google.logging.v2.LoggingServiceV2/"
+priv const CONFIG: str = "/google.logging.v2.ConfigServiceV2/"
+priv const METRICS: str = "/google.logging.v2.MetricsServiceV2/"
+priv const MAX_REPLY_BYTES: u64 = 67_108_864
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use. For a local test server, start it with `http://` and use
+    /// [[auth.Credentials.anonymous]]; nothing else is sent unencrypted.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+}
+
+/// A connection to Cloud Logging. Close it with [[Client.close]], which also sends the entries
+/// that are still waiting.
+pub struct Client {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv pending: std.sync.Shared<std.sync.Mutex<Pending>>,
+    priv project: str,
+    priv timeout_ms: u64,
+}
+
+/// A client for the project called `project`. Connects on first use.
+pub fn Client.new(project: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    if project.len() == 0 || project.contains("/") { fail invalid("\"$project\" is not a project; it should look like my-project") }
+    let ClientConfig { credentials, endpoint, timeout_ms } = move config
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let host: str = endpoint ?? HOST
+    let to = if host.starts_with("http://") { auth.internal.Endpoint.emulator(host["http://".len()..host.len()])? } else { auth.internal.Endpoint.google(host)? }
+    let pending = Pending { id_prefix: random_prefix()? }
+    Client { conn: std.sync.Mutex.new(auth.internal.Conn.new(move to, move creds)?), pending: std.sync.Shared.new_mutex(move pending), project: project.clone(), timeout_ms }
+}
+
+/// Sends the entries that are still waiting and closes the connection. To learn whether they
+/// arrived, call [[Client.flush]] first.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    let _ = try c.flush()
+    let Client { conn, pending, .. } = move c
+    std.sync.Shared.release_mutex(move pending)
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// `repeatable` says that carrying it out twice does no harm.
+priv fn call(c: Client, method: str, request: [u8], params: str, repeatable: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let headers: Vec<(str, str)> = []
+    if params.len() > 0 { headers.push(("x-goog-request-params", params.clone())) }
+    let options = auth.internal.CallOptions { timeout_ms: c.timeout_ms, idempotent: repeatable, headers }
+    let deadline: u64 = auth.internal.deadline_after(c.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    loop {
+        try {
+            break c.conn.with { mut conn => conn.unary(method, request, options)? }
+        } catch { err => {
+            // Google allows only so many requests a minute, so waiting helps.
+            let again: bool = (repeatable && err.code is .Internal) || err.code is .ResourceExhausted || err.code is .Aborted
+            if !again || !backoff.pause(deadline) { fail err }
+        } }
+    }
+}
+
+priv fn routing(key: str, name: str) -> str {
+    let out: str = "$key="
+    std.url.encode_form_bytes(mut out, name)
+    out
+}
+
+/// A log's full name. In it, a `/` in the ID is written `%2F`.
+priv fn log_path(project: str, id: str) -> str fails { grpc.Status } {
+    if id.len() == 0 || id.len() > 511 { fail invalid("a log's ID has 1 to 511 characters") }
+    for b in std.bytes.of_str(id) {
+        // a-z, A-Z, 0-9, / _ - .
+        let fine: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 47 || b == 95 || b == 45 || b == 46
+        if !fine { fail invalid("\"$id\" is not a log ID; only letters, digits and / _ - . may be used") }
+    }
+    "projects/$project/logs/${id.replace("/", "%2F")}"
+}
+
+/// The full name of a sink, metric or exclusion. `kind` is `sinks` or `metrics`.
+priv fn item_path(project: str, kind: str, id: str) -> str fails { grpc.Status } {
+    if id.len() == 0 { fail invalid("the name is empty") }
+    for b in std.bytes.of_str(id) {
+        // Metrics may also be called something like `a/b`, which is written `a%2Fb`.
+        if b <= 32 || b > 126 || b == 37 || (b == 47 && kind != "metrics") { fail invalid("\"$id\" is not a name; use letters, digits and _ - .") }
+    }
+    "projects/$project/$kind/${id.replace("/", "%2F")}"
+}
+
+/// The ID in a log's full name.
+priv fn log_id(path: str) -> str {
+    let at: u64 = path.find("/logs/") ?? { return path.clone() }
+    let id: str = path["/logs/".len() + at..path.len()].clone()
+    id.replace("%2F", "/").replace("%2f", "/")
+}
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("the server sent an invalid reply: $what") }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail bad_reply("$e") }
+}
+
+test "log names" {
+    assert log_path("p", "a/b.c")? == "projects/p/logs/a%2Fb.c"
+    assert log_id("projects/p/logs/a%2Fb.c") == "a/b.c"
+    for bad in ["", "a b", "a%2Fb", "é", "x@y"] { assert (try log_path("p", bad)) is .Err(_) }
+}

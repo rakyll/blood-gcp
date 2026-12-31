@@ -1,0 +1,219 @@
+/// Spanner, for reading, querying and changing the rows of a database.
+///
+/// Every error is a [[grpc.Status]].
+namespace spanner
+
+priv const HOST: str = "spanner.googleapis.com"
+priv const SERVICE: str = "/google.spanner.v1.Spanner/"
+priv const MAX_REPLY_BYTES: u64 = 268_435_456
+/// Google forgets a session after 28 days; its own clients replace theirs after seven.
+priv const SESSION_MAX_AGE_NS: u64 = 604_800_000_000_000
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use, such as a regional one.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request other than a query, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// Time allowed for each wait for more rows, retries included. Zero means no limit.
+    pub query_timeout_ms: u64 = 600_000,
+}
+
+/// A connection to one database. Close it with [[Client.close]].
+pub struct Client {
+    priv state: std.sync.Mutex<State>,
+    priv database: str,
+    priv timeout_ms: u64,
+    priv query_timeout_ms: u64,
+}
+
+priv struct State {
+    conn: auth.internal.Conn,
+    /// The one multiplexed session every call uses, once made.
+    session: str = "",
+    session_made: u64 = 0,
+    /// The read-write transactions now running.
+    txs: Vec<TxState> = [],
+    next_tx: u64 = 0,
+}
+
+/// A client for `database` in `instance` of `project`, each by its short name. Connects on first use.
+/// If the environment variable `SPANNER_EMULATOR_HOST` is set, uses that emulator, without
+/// auth.
+pub fn Client.new(project: str, instance: str, database: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    auth.internal.check_name(project, "project")?
+    auth.internal.check_name(instance, "Spanner instance")?
+    auth.internal.check_name(database, "Spanner database")?
+    let ClientConfig { credentials, endpoint, timeout_ms, query_timeout_ms } = move config
+    let conn = connect(move credentials, move endpoint)?
+    Client { state: std.sync.Mutex.new(State { conn }), database: "projects/$project/instances/$instance/databases/$database", timeout_ms, query_timeout_ms }
+}
+
+priv fn connect(move credentials: Option<auth.Credentials>, move endpoint: Option<str>) -> auth.internal.Conn
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    if std.sys.Env.var_non_empty("SPANNER_EMULATOR_HOST") is .Some(address) {
+        return auth.internal.Conn.new(auth.internal.Endpoint.emulator(address)?, auth.Credentials.anonymous())?
+    }
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    auth.internal.Conn.new(auth.internal.Endpoint.google(endpoint ?? HOST)?, move creds)?
+}
+
+/// Closes the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { state, .. } = move c
+    let State { conn, .. } = std.sync.Mutex.into_inner(move state)
+    auth.internal.Conn.close(move conn)
+}
+
+/// The full name, such as `projects/P/instances/I/databases/D`, which [[DatabaseAdminClient]] takes.
+pub fn Client.database_name(c: Client) -> str { c.database.clone() }
+
+/// Applies `mutations` together, all or nothing, and returns when they were committed.
+pub fn Client.apply(c: Client, mutations: [Mutation]) -> Option<std.time.Timestamp>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let resp = c.read_write_transaction { tx => try { tx.buffer_write(mutations)? } }?
+    resp.commit_ts
+}
+
+/// Runs an `UPDATE` or `DELETE` that may be too large for one transaction, by applying it to
+/// parts of the table separately. Each part is changed at least once, so use only statements that
+/// can be repeated harmlessly. Returns the least number of rows that were changed.
+pub fn Client.partitioned_update(c: Client, statement: Statement, timeout_ms: u64 = 3_600_000) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    loop {
+        try {
+            let session: str = session_name(c, deadline)?
+            let mode = googleapis.spanner.v1.TransactionOptions { mode: .Some(.PartitionedDml(googleapis.spanner.v1.TransactionOptions_PartitionedDml {})) }
+            let id: Vec<u8> = begin(c, session, mode, .None, "", deadline)?.id.clone()
+            let request = sql_request(statement, QueryOptions {}, "")?
+            request.session = session.clone()
+            request.transaction = selector(.Id(id))
+            let bytes: Vec<u8> = session_call(c, "ExecuteSql", request.encode().view_of(), session, true, deadline)?
+            break row_count(decoded(try googleapis.spanner.v1.ResultSet.decode(bytes.view_of(), wire_limits()))?.stats)?
+        } catch { err => {
+            if session_lost(err) { forget_session(c) } else if !(err.code is .Aborted) { fail err }
+            if !backoff.pause(deadline) { fail err }
+        } }
+    }
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+/// The session to use, making one if need be.
+priv fn session_name(c: Client, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let now: u64 = std.sys.Clock.now()
+    let known: str = c.state.with { mut s => if now - s.session_made < SESSION_MAX_AGE_NS { s.session.clone() } else { "" } }
+    if known.len() > 0 { return known }
+    let request = googleapis.spanner.v1.CreateSessionRequest {
+        database: c.database.clone(),
+        session: .Some(googleapis.spanner.v1.Session { multiplexed: true }),
+    }
+    let options = call_options(c, routing("database", c.database), true, time_left(deadline)?)
+    let bytes: Vec<u8> = c.state.with { mut s => s.conn.unary("${SERVICE}CreateSession", request.encode().view_of(), options)? }
+    let made = decoded(try googleapis.spanner.v1.Session.decode(bytes.view_of(), wire_limits()))?
+    if made.name.len() == 0 { fail bad_reply("no session") }
+    let name: str = made.name.clone()
+    c.state.with { mut s =>
+        s.session = name.clone()
+        s.session_made = now
+    }
+    name
+}
+
+priv fn forget_session(c: Client) { c.state.with { mut s => s.session = "" } }
+
+priv fn session_lost(err: grpc.Status) -> bool { err.code is .NotFound && err.message.contains("Session not found") }
+
+/// Makes a call that changes nothing if repeated, or that the server recognises as a repeat.
+priv fn session_call(c: Client, method: str, request: [u8], session: str, leader: bool, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let options = call_options(c, routing("session", session), leader, time_left(deadline)?)
+    c.state.with { mut s => s.conn.unary("$SERVICE$method", request, options)? }
+}
+
+priv fn begin(c: Client, session: str, options: googleapis.spanner.v1.TransactionOptions, mutation: Option<googleapis.spanner.v1.Mutation>, tag: str, deadline: u64) -> googleapis.spanner.v1.Transaction
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let leader: bool = !(options.mode is .Some(.ReadOnly(_)))
+    let request = googleapis.spanner.v1.BeginTransactionRequest {
+        session: session.clone(),
+        options: .Some(options.clone()),
+        mutation_key: mutation.clone(),
+        request_options: request_options(.None, "", tag),
+    }
+    let bytes: Vec<u8> = session_call(c, "BeginTransaction", request.encode().view_of(), session, leader, deadline)?
+    let tx = decoded(try googleapis.spanner.v1.Transaction.decode(bytes.view_of(), wire_limits()))?
+    if tx.id.len() == 0 { fail bad_reply("no transaction") }
+    tx.clone()
+}
+
+/// `leader` says that only the database's leading region can answer.
+priv fn call_options(c: Client, params: str, leader: bool, timeout_ms: u64) -> auth.internal.CallOptions {
+    let headers: Vec<(str, str)> = [("x-goog-request-params", params.clone()), ("google-cloud-resource-prefix", c.database.clone())]
+    if leader { headers.push(("x-goog-spanner-route-to-leader", "true")) }
+    auth.internal.CallOptions { timeout_ms, idempotent: true, headers }
+}
+
+/// The `x-goog-request-params` header, by which Google routes a request.
+priv fn routing(key: str, value: str) -> str {
+    let out: str = "$key="
+    std.url.encode_form_bytes(mut out, value)
+    out
+}
+
+priv fn selector(s: googleapis.spanner.v1.TransactionSelector_Selector) -> Option<googleapis.spanner.v1.TransactionSelector> {
+    .Some(googleapis.spanner.v1.TransactionSelector { selector: .Some(s.clone()) })
+}
+
+/// Milliseconds until `deadline`, at least one; zero when there is no deadline.
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } fails { grpc.Status } {
+    if deadline == std.u64.MAX { return 0 }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail grpc.Status.deadline_exceeded("the call took too long") }
+    (deadline - now) / 1_000_000 + 1
+}
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("the server sent an invalid reply: $what") }
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail bad_reply("$e") }
+}
+
+priv fn time_from_proto(t: Option<googleapis.protobuf.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(x) = t else { return .None }
+    // Years outside 1677 to 2262 do not fit.
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Timestamp { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}
+
+priv fn time_to_proto(t: std.time.Timestamp) -> googleapis.protobuf.Timestamp {
+    let nanos: i64 = t.ns % 1_000_000_000
+    let seconds: i64 = t.ns / 1_000_000_000
+    if nanos < 0 { nanos += 1_000_000_000; seconds -= 1 }
+    googleapis.protobuf.Timestamp { seconds, nanos: nanos.to_i32() }
+}
+
+priv fn duration_to_proto(d: std.time.Duration) -> googleapis.protobuf.Duration {
+    googleapis.protobuf.Duration { seconds: d.ns / 1_000_000_000, nanos: (d.ns % 1_000_000_000).to_i32() }
+}

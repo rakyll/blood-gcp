@@ -1,0 +1,90 @@
+/// Backups of an instance.
+namespace sql
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BackupStatus {
+    /// Something this client does not know.
+    Unknown,
+    Enqueued,
+    /// It could not begin when it should have.
+    Overdue,
+    Running,
+    Failed,
+    Successful,
+    /// It was not needed.
+    Skipped,
+    /// It is being deleted, or is gone.
+    Deleted,
+    DeletionFailed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BackupRun {
+    /// For [[Instances.restore_backup]].
+    pub id: i64,
+    pub status: BackupStatus = .Unknown,
+    /// The schedule made it, not a call to [[BackupRuns.insert]].
+    pub automated: bool = false,
+    pub description: str = "",
+    /// Where it is kept, such as `eu`.
+    pub location: str = "",
+    /// Why it failed, if it did.
+    pub error: str = "",
+    pub started: Option<std.time.Timestamp> = .None,
+    pub ended: Option<std.time.Timestamp> = .None,
+}
+
+/// The backups of one instance.
+pub struct BackupRuns { priv client: view Client, priv instance: str }
+
+pub fn Client.backup_runs(c: Client, instance: str) -> BackupRuns from { c } { BackupRuns { client: c, instance: instance.clone() } }
+
+/// Makes a backup now. It stays until you delete it or the instance. Find it with
+/// [[BackupRuns.list]].
+pub fn BackupRuns.insert(v: BackupRuns, description: str = "") -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let f = auth.internal.fields()
+    auth.internal.put_text(mut f, "description", description)
+    change(v.client, .Post, "${instance_path(v.client, v.instance)?}/backupRuns", auth.internal.done(f))?
+}
+
+pub fn BackupRuns.get(v: BackupRuns, id: i64) -> BackupRun needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { backup_from(from_json<BackupRunJson>(read(v.client, backup_path(v, id)?)?)?) }
+
+/// All of them, the newest first.
+pub fn BackupRuns.list(v: BackupRuns) -> Vec<BackupRun> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let out: Vec<BackupRun> = []
+    for text in pages(v.client, "${instance_path(v.client, v.instance)?}/backupRuns")? {
+        for j in from_json<BackupRunList>(text)?.items { out.push(backup_from(j)) }
+    }
+    out
+}
+
+pub fn BackupRuns.delete(v: BackupRuns, id: i64) -> Operation needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { change(v.client, .Delete, backup_path(v, id)?)? }
+
+priv fn backup_path(v: BackupRuns, id: i64) -> str fails { grpc.Status } {
+    if id <= 0 { fail invalid("a backup's ID is more than zero") }
+    "${instance_path(v.client, v.instance)?}/backupRuns/$id"
+}
+
+priv fn backup_from(j: BackupRunJson) -> BackupRun {
+    BackupRun {
+        id: auth.internal.number(j.id), automated: j.type == "AUTOMATED", description: j.description.clone(), location: j.location.clone(),
+        error: if j.error is .Some(e) { e.message.clone() } else { "" }, started: auth.internal.time_from(j.startTime), ended: auth.internal.time_from(j.endTime),
+        status: match j.status {
+            "ENQUEUED" => .Enqueued,
+            "OVERDUE" => .Overdue,
+            "RUNNING" => .Running,
+            "FAILED" => .Failed,
+            "SUCCESSFUL" => .Successful,
+            "SKIPPED" => .Skipped,
+            "DELETED" | "DELETION_PENDING" => .Deleted,
+            "DELETION_FAILED" => .DeletionFailed,
+            _ => .Unknown,
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct BackupRunList { items: Vec<BackupRunJson> = [] }
+
+@derive(std.Json)
+priv struct BackupRunJson { id: str = "", status: str = "", type: str = "", description: str = "", location: str = "", error: Option<OperationError> = .None, startTime: str = "", endTime: str = "" }

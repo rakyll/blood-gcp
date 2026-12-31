@@ -1,0 +1,356 @@
+/// Bigtable's data, for reading and writing rows.
+namespace bigtable
+
+priv const DATA_HOST: str = "bigtable.googleapis.com"
+priv const DATA_SERVICE: str = "/google.bigtable.v2.Bigtable/"
+/// The most changes the server takes in one bulk request.
+priv const MAX_BULK_MUTATIONS: u64 = 100_000
+priv const MAX_REPLY_BYTES: u64 = 268_435_456
+
+/// Settings for [[Client.new]] and [[AdminClient.new]].
+pub struct ClientOptions {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// The app profile that decides which clusters serve this client. Not used by admin calls.
+    pub app_profile: str = "",
+    /// Another server to use, such as a regional one.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each call, retries included, except as [[ReadOptions]] says. Zero means
+    /// no limit.
+    pub timeout_ms: u64 = 60_000,
+}
+
+/// A connection to one Bigtable instance. Close it with [[Client.close]].
+pub struct Client {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv instance: str,
+    priv app_profile: str,
+    priv timeout_ms: u64,
+}
+
+/// A client for the data in `project`'s `instance`. Connects on first use. If the environment
+/// variable `BIGTABLE_EMULATOR_HOST` is set, uses that emulator, without auth.
+pub fn Client.new(project: str, instance: str, move options: ClientOptions = ClientOptions {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    let app_profile: str = options.app_profile.clone()
+    let timeout_ms: u64 = options.timeout_ms
+    let conn = connect(DATA_HOST, move options)?
+    Client { conn: std.sync.Mutex.new(move conn), instance: "projects/$project/instances/$instance", app_profile, timeout_ms }
+}
+
+priv fn connect(host: str, move options: ClientOptions) -> auth.internal.Conn
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    if std.sys.Env.var_non_empty("BIGTABLE_EMULATOR_HOST") is .Some(address) {
+        return auth.internal.Conn.new(auth.internal.Endpoint.emulator(address)?, auth.Credentials.anonymous())?
+    }
+    let ClientOptions { credentials, endpoint, .. } = move options
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    auth.internal.Conn.new(auth.internal.Endpoint.google(endpoint ?? host)?, move creds)?
+}
+
+/// Closes the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { conn, .. } = move c
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+/// One table. Costs nothing to open; whether it exists shows on first use.
+pub struct Table { priv client: view Client, priv name: str }
+
+pub fn Client.open(c: Client, table: str) -> Table from { c } {
+    Table { client: c, name: "${c.instance}/tables/$table" }
+}
+
+// ---- Reading -----------------------------------------------------------------------------
+
+/// Settings for [[Table.read_row]] and [[Table.read_rows]].
+pub struct ReadOptions {
+    /// Which cells to return.
+    pub filter: Option<Filter> = .None,
+    /// Stop after this many rows. Zero means no limit.
+    pub limit_rows: u64 = 0,
+    /// Read from the last key to the first.
+    pub reverse_scan: bool = false,
+    /// Time allowed for the whole read. Zero means no limit.
+    pub timeout_ms: u64 = 600_000,
+}
+
+/// Reads one row, or `.None` if it does not exist or the filter leaves nothing of it.
+pub fn Table.read_row(t: Table, row: [u8], options: ReadOptions = ReadOptions {}) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let found: Option<Row> = .None
+    t.read_rows(single_row(row), options) { r =>
+        found = .Some(r.clone())
+        true
+    }?
+    found
+}
+
+/// Calls `f` with each row in turn until it returns `false`. After a temporary error the read
+/// carries on from the last row, so no row is missed or given twice.
+pub fn Table.read_rows(t: Table, rows: RowSet, options: ReadOptions, f: (Row) -> bool from { f })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(options.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    let last: Vec<u8> = []
+    let count: u64 = 0
+    loop {
+        let left: RowSet = if last.len() == 0 { rows.clone() } else { rowset_after(rows, last.view_of(), options.reverse_scan) }
+        // An empty set would mean the whole table to the server.
+        if rowset_is_empty(left) || (options.limit_rows > 0 && count >= options.limit_rows) { return }
+        let before: Vec<u8> = last.clone()
+        try {
+            t.read_once(left, options, deadline, mut last, mut count, f)?
+            return
+        } catch { err => {
+            if !worth_retrying(err) { fail err }
+            if last != before { backoff = auth.internal.Backoff.new() }
+            if !backoff.pause(deadline) { fail err }
+        } }
+    }
+}
+
+/// One attempt at a read. `last` and `count` record how far it got.
+priv fn Table.read_once(t: Table, rows: RowSet, options: ReadOptions, deadline: u64, mut last: Vec<u8>, mut count: u64, f: (Row) -> bool from { f })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = t.client
+    let request = googleapis.bigtable.v2.ReadRowsRequest {
+        table_name: t.name.clone(),
+        app_profile_id: c.app_profile.clone(),
+        rows: .Some(rowset_to_proto(rows)),
+        reversed: options.reverse_scan,
+    }
+    if options.filter is .Some(x) { request.filter = .Some(x.pb.clone()) }
+    if options.limit_rows > 0 { request.rows_limit = (options.limit_rows - count).to_i64() }
+    let call = t.call_options(time_left(deadline)?, true)
+    let s: auth.internal.Stream = c.conn.with { mut conn => conn.server_stream("${DATA_SERVICE}ReadRows", request.encode().view_of(), call)? }
+    defer c.conn.with { mut conn => conn.finish(s) }
+    let reader = ChunkReader { reversed: options.reverse_scan, last_key: last.clone() }
+    loop {
+        // The connection is only borrowed for a moment, so `f` may use this client too.
+        let next: Option<Vec<u8>> = c.conn.with { mut conn => conn.recv(s)? }
+        let .Some(bytes) = next else { break }
+        let reply = decoded(try googleapis.bigtable.v2.ReadRowsResponse.decode(bytes.view_of(), wire_limits()))?
+        for i in 0..reply.chunks.len() {
+            let .Some(row) = chunk_process(mut reader, mut reply.chunks[i])? else { continue }
+            last = row.key.clone()
+            count += 1
+            if !f(row) { return }
+        }
+        chunk_skip_to(mut reader, reply.last_scanned_row_key.view_of())?
+        if reply.last_scanned_row_key.len() > 0 { last = reply.last_scanned_row_key.clone() }
+    }
+    chunk_finish(reader)?
+}
+
+/// Keys that split the table into parts of roughly equal size.
+pub fn Table.sample_row_keys(t: Table) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.bigtable.v2.SampleRowKeysRequest { table_name: t.name.clone(), app_profile_id: t.client.app_profile.clone() }
+    let deadline: u64 = auth.internal.deadline_after(t.client.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    loop {
+        let keys: Vec<Vec<u8>> = []
+        try {
+            t.each_reply("SampleRowKeys", request.encode().view_of(), deadline, true) { bytes =>
+                try {
+                    let reply = decoded(try googleapis.bigtable.v2.SampleRowKeysResponse.decode(bytes, wire_limits()))?
+                    if reply.row_key.len() > 0 { keys.push(reply.row_key.clone()) }
+                    .None
+                } catch { err => .Some(err) }
+            }?
+            break keys
+        } catch { err => if !worth_retrying(err) || !backoff.pause(deadline) { fail err } }
+    }
+}
+
+// ---- Writing -----------------------------------------------------------------------------
+
+/// Applies `m` to one row, all or nothing. Retried after temporary errors unless it uses
+/// [[SERVER_TIME]], adds to a cell, or is conditional.
+pub fn Table.apply(t: Table, row: [u8], m: Mutation)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if m.cond is .Some(_) {
+        let _ = t.apply_cond(row, m)?
+        return
+    }
+    let request = googleapis.bigtable.v2.MutateRowRequest {
+        table_name: t.name.clone(),
+        app_profile_id: t.client.app_profile.clone(),
+        row_key: row.to_vec(),
+        mutations: m.ops.clone(),
+    }
+    let _ = t.unary("MutateRow", request.encode().view_of(), repeatable(m.ops))?
+}
+
+/// Applies a mutation made by [[Mutation.new_cond]] and says whether its condition matched.
+pub fn Table.apply_cond(t: Table, row: [u8], m: Mutation) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let .Some(cond) = m.cond else { fail grpc.Status.invalid_argument("this mutation has no condition") }
+    let request = googleapis.bigtable.v2.CheckAndMutateRowRequest {
+        table_name: t.name.clone(),
+        app_profile_id: t.client.app_profile.clone(),
+        row_key: row.to_vec(),
+        predicate_filter: .Some(cond.predicate.clone()),
+        true_mutations: cond.yes.clone(),
+        false_mutations: cond.no.clone(),
+    }
+    let bytes: Vec<u8> = t.unary("CheckAndMutateRow", request.encode().view_of(), false)?
+    decoded(try googleapis.bigtable.v2.CheckAndMutateRowResponse.decode(bytes.view_of(), wire_limits()))?.predicate_matched
+}
+
+/// Applies `muts[i]` to `row_keys[i]`. Each row changes all or nothing, but some rows may
+/// succeed while others fail. Returns an empty list if every row succeeded, otherwise one entry
+/// for each row, `.None` where it succeeded.
+pub fn Table.apply_bulk(t: Table, row_keys: [Vec<u8>], muts: [Mutation]) -> Vec<Option<grpc.Status>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if row_keys.len() != muts.len() { fail grpc.Status.invalid_argument("${row_keys.len()} row keys but ${muts.len()} mutations") }
+    for m in muts {
+        if m.cond is .Some(_) { fail grpc.Status.invalid_argument("conditional mutations cannot be applied in bulk") }
+    }
+    let results: Vec<Option<grpc.Status>> = []
+    for _ in muts { results.push(.Some(grpc.Status.unavailable("not sent"))) }
+    let deadline: u64 = auth.internal.deadline_after(t.client.timeout_ms)
+    let first: u64 = 0
+    while first < muts.len() {
+        let group: Vec<u64> = [first]
+        let ops: u64 = muts[first].ops.len()
+        let next: u64 = first + 1
+        while next < muts.len() && ops + muts[next].ops.len() <= MAX_BULK_MUTATIONS {
+            ops += muts[next].ops.len()
+            group.push(next)
+            next += 1
+        }
+        t.apply_group(row_keys, muts, move group, deadline, mut results)
+        first = next
+    }
+    for r in results { if r is .Some(_) { return results } }
+    []
+}
+
+/// Sends the rows numbered in `group`, then again those that failed and may be repeated.
+priv fn Table.apply_group(t: Table, row_keys: [Vec<u8>], muts: [Mutation], move group: Vec<u64>, deadline: u64, mut results: Vec<Option<grpc.Status>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    let backoff = auth.internal.Backoff.new()
+    let todo: Vec<u64> = move group
+    loop {
+        let request = googleapis.bigtable.v2.MutateRowsRequest { table_name: t.name.clone(), app_profile_id: t.client.app_profile.clone() }
+        for i in todo {
+            request.entries.push(googleapis.bigtable.v2.MutateRowsRequest_Entry { row_key: row_keys[i].clone(), mutations: muts[i].ops.clone() })
+            results[i] = .Some(grpc.Status.internal("the server gave no result for this row"))
+        }
+        let answered: Vec<bool> = []
+        for _ in todo { answered.push(false) }
+        try {
+            t.each_reply("MutateRows", request.encode().view_of(), deadline, false) { bytes =>
+                try {
+                    let reply = decoded(try googleapis.bigtable.v2.MutateRowsResponse.decode(bytes, wire_limits()))?
+                    for e in reply.entries {
+                        if e.index < 0 || e.index.to_u64() >= todo.len() { fail grpc.Status.internal("the server sent an invalid reply: no such entry") }
+                        let at: u64 = e.index.to_u64()
+                        answered[at] = true
+                        results[todo[at]] = entry_error(e)
+                    }
+                    .None
+                } catch { err => .Some(err) }
+            }?
+        } catch { err => {
+            for at in 0..todo.len() { if !answered[at] { results[todo[at]] = .Some(err.clone()) } }
+        } }
+        let again: Vec<u64> = []
+        for i in todo {
+            if results[i] is .Some(err) && worth_retrying(err) && repeatable(muts[i].ops) { again.push(i) }
+        }
+        if again.len() == 0 || !backoff.pause(deadline) { return }
+        todo = move again
+    }
+}
+
+priv fn entry_error(e: googleapis.bigtable.v2.MutateRowsResponse_Entry) -> Option<grpc.Status> {
+    let .Some(s) = e.status else { return .None }
+    if s.code == 0 { return .None }
+    .Some(grpc.Status.new(grpc.Code.from_u8(s.code.to_u8()) ?? .Unknown, s.message))
+}
+
+/// Applies `m` atomically and returns the cells it wrote. Never sent twice.
+pub fn Table.apply_read_modify_write(t: Table, row: [u8], m: ReadModifyWrite) -> Row
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request = googleapis.bigtable.v2.ReadModifyWriteRowRequest {
+        table_name: t.name.clone(),
+        app_profile_id: t.client.app_profile.clone(),
+        row_key: row.to_vec(),
+        rules: m.rules.clone(),
+    }
+    let bytes: Vec<u8> = t.unary("ReadModifyWriteRow", request.encode().view_of(), false)?
+    let reply = decoded(try googleapis.bigtable.v2.ReadModifyWriteRowResponse.decode(bytes.view_of(), wire_limits()))?
+    let .Some(pb) = reply.row else { fail grpc.Status.internal("the server sent an invalid reply: no row") }
+    row_from_proto(pb.clone())
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+priv fn Table.call_options(t: Table, timeout_ms: u64, idempotent: bool) -> auth.internal.CallOptions {
+    let params: str = "table_name="
+    std.url.encode_form_bytes(mut params, t.name)
+    params.push("&app_profile_id=")
+    std.url.encode_form_bytes(mut params, t.client.app_profile)
+    // The server refuses reverse scans, and never reports scan positions, unless told that the
+    // client understands them.
+    let features = googleapis.bigtable.v2.FeatureFlags { reverse_scans: true, last_scanned_row_responses: true }
+    let flags: str = std.enc.base64_str(features.encode().view_of(), .Url)
+    auth.internal.CallOptions { timeout_ms, idempotent, headers: [("x-goog-request-params", params), ("bigtable-features", flags)] }
+}
+
+priv fn Table.unary(t: Table, method: str, request: [u8], idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let call = t.call_options(t.client.timeout_ms, idempotent)
+    t.client.conn.with { mut conn => conn.unary("$DATA_SERVICE$method", request, call)? }
+}
+
+/// Makes a streaming call once and gives `f` each reply.
+priv fn Table.each_reply(t: Table, method: str, request: [u8], deadline: u64, idempotent: bool, f: ([u8]) -> Option<grpc.Status> from { f })
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = t.client
+    let call = t.call_options(time_left(deadline)?, idempotent)
+    let s: auth.internal.Stream = c.conn.with { mut conn => conn.server_stream("$DATA_SERVICE$method", request, call)? }
+    defer c.conn.with { mut conn => conn.finish(s) }
+    loop {
+        let next: Option<Vec<u8>> = c.conn.with { mut conn => conn.recv(s)? }
+        let .Some(bytes) = next else { return }
+        if f(bytes.view_of()) is .Some(err) { fail err }
+    }
+}
+
+/// Milliseconds until `deadline`, at least one; zero when there is no deadline.
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } fails { grpc.Status } {
+    if deadline == std.u64.MAX { return 0 }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail grpc.Status.deadline_exceeded("the call took too long") }
+    (deadline - now) / 1_000_000 + 1
+}
+
+/// The errors Google's clients treat as temporary for calls that are safe to repeat.
+priv fn worth_retrying(err: grpc.Status) -> bool { err.code is .Unavailable | .Aborted | .DeadlineExceeded }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail grpc.Status.internal("the server sent an invalid reply: $e") }
+}

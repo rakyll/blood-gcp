@@ -1,0 +1,238 @@
+/// The Pub/Sub client against Google's in-memory server. Run with `./test.sh`, which starts it;
+/// without it these tests are skipped. `GCP_TEST_PUBSUB_FLAKY` is the same behind a proxy that
+/// misbehaves, described in the Pub/Sub test server's `main.go`.
+namespace gcp_tests
+
+priv fn pubsub_at(address: str) -> pubsub.Client
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PUBSUB_EMULATOR_HOST", address.clone())])?) } { pubsub.Client.new("p")? }
+}
+
+test "Pub/Sub topics and subscriptions can be created, changed, listed and deleted" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        let hour = std.time.seconds(3_600)
+        let made = client.create_topic("admin", pubsub.TopicConfig { labels: [("b", "2"), ("a", "1")], retention: .Some(hour) })?
+        assert made.name == "projects/p/topics/admin" && made.config.labels == [("a", "1"), ("b", "2")] && made.config.retention == .Some(hour)
+        assert client.get_topic("projects/p/topics/admin")? == made
+        assert code_of(try client.create_topic("admin")) is .Some(.AlreadyExists)
+        client.create_topic("admin-dead")?
+        let names: Vec<str> = []
+        for t in client.list_topics()? { names.push(t.name.clone()) }
+        assert names.contains("projects/p/topics/admin") && names.contains("projects/p/topics/admin-dead")
+
+        let config = pubsub.SubscriptionConfig {
+            topic: "admin", ack_deadline_s: 30, labels: [("x", "y")], filter: "attributes.kind = \"order\"", enable_message_ordering: true,
+            dead_letter: .Some(pubsub.DeadLetterPolicy { topic: "admin-dead", max_delivery_attempts: 7 }),
+            retry: .Some(pubsub.RetryPolicy { minimum_backoff: std.time.seconds(20) }), retention: .Some(hour), retain_acked_messages: true,
+        }
+        let sub = client.create_subscription("admin", config)?
+        assert sub.name == "projects/p/subscriptions/admin" && sub.config.topic == made.name && sub.config.ack_deadline_s == 30 && sub.config.enable_message_ordering
+        assert sub.config.dead_letter == .Some(pubsub.DeadLetterPolicy { topic: "projects/p/topics/admin-dead", max_delivery_attempts: 7 })
+        assert sub.config.retry is .Some(r) && r.minimum_backoff == std.time.seconds(20) && r.maximum_backoff == std.time.seconds(600)
+        assert sub.config.filter == config.filter && sub.config.retention == .Some(hour) && sub.config.retain_acked_messages && sub.config.labels == [("x", "y")]
+        assert client.get_subscription("admin")? == sub
+
+        let changed = client.update_subscription("admin", pubsub.SubscriptionToUpdate { ack_deadline_s: .Some(60), labels: .Some([]), push_endpoint: .Some("https://example.com/push") })?
+        assert changed.config.ack_deadline_s == 60 && changed.config.labels.len() == 0 && changed.config.push_endpoint == "https://example.com/push"
+        assert changed.config.filter == config.filter
+        assert client.update_subscription("admin", pubsub.SubscriptionToUpdate {})? == changed
+        assert client.list_subscriptions()?.contains(changed)
+
+        client.delete_subscription("admin")?
+        client.delete_topic("admin")?
+        assert code_of(try client.get_subscription("admin")) is .Some(.NotFound) && code_of(try client.get_topic("admin")) is .Some(.NotFound)
+        assert code_of(try client.get_topic("a/b")) is .Some(.InvalidArgument)
+    }
+}
+
+test "Pub/Sub messages arrive as they were sent, and again when refused" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        client.create_topic("basic")?
+        client.create_subscription("basic", pubsub.SubscriptionConfig { topic: "basic" })?
+        let topic = client.publisher("basic")
+        let binary: Vec<u8> = [0u8, 255u8, 10u8]
+        let first = topic.publish(pubsub.Message { data: binary.clone(), attributes: [("z", "é"), ("a", "")] })?
+        let sub = client.subscriber("basic")
+        let times: u64 = 0
+        let good: u64 = 0
+        sub.receive { m =>
+            times += 1
+            if m.id == first && m.data == binary && m.attributes == [("a", ""), ("z", "é")] && m.publish_time is .Some(_) && (try m.text()) is .Err(_) { good += 1 }
+            if times == 1 { m.nack() } else { m.ack() }
+            times < 2
+        }?
+        assert times == 2 && good == 2
+
+        // Those not reached, and those not acknowledged, come again.
+        topic.publish_all([pubsub.text_message("a"), pubsub.text_message("b"), pubsub.text_message("c")])?
+        sub.receive { m => false }?
+        let seen: Vec<str> = []
+        sub.receive_settings.stop_when_idle_ms = 1_500
+        sub.receive { m =>
+            m.ack()
+            seen.push(m.text() ?? "?")
+            true
+        }?
+        seen.sort()
+        assert seen == ["a", "b", "c"]
+        let extra: u64 = 0
+        sub.receive { m => extra += 1; true }?
+        assert extra == 0
+
+        assert code_of(try topic.publish(pubsub.Message {})) is .Some(.InvalidArgument)
+        assert code_of(try client.publisher("missing").publish(pubsub.text_message("x"))) is .Some(.NotFound)
+        assert code_of(try client.subscriber("missing").receive { m => true }) is .Some(.NotFound)
+        sub.receive_settings.ack_deadline_s = 5
+        assert code_of(try sub.receive { m => true }) is .Some(.InvalidArgument)
+    }
+}
+
+test "Pub/Sub messages in bulk each arrive once" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        client.create_topic("bulk")?
+        client.create_subscription("bulk", pubsub.SubscriptionConfig { topic: "bulk" })?
+        let messages: Vec<pubsub.Message> = []
+        for i in 0..300 { messages.push(pubsub.text_message("$i")) }
+        for _ in 0..3 { messages.push(pubsub.Message { data: noise(1_000_000) }) }
+        let ids = client.publisher("bulk").publish_all(messages.view_of())?
+        assert ids.len() == 303
+        let seen: Vec<str> = []
+        let sub = client.subscriber("bulk")
+        sub.receive_settings.stop_when_idle_ms = 3_000
+        sub.receive { m =>
+            m.ack()
+            seen.push(m.id.clone())
+            seen.len() < 303
+        }?
+        seen.sort()
+        ids.sort()
+        assert seen == ids
+
+        // More than fit in one request.
+        client.create_topic("many")?
+        let small: Vec<pubsub.Message> = []
+        for i in 0..2_500 { small.push(pubsub.text_message("$i")) }
+        let many = client.publisher("many").publish_all(small.view_of())?
+        many.sort()
+        many.dedup()
+        assert many.len() == 2_500
+    }
+}
+
+test "Pub/Sub recovers from broken streams and refused calls" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB_FLAKY") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        client.create_topic("flaky")?
+        client.create_subscription("flaky", pubsub.SubscriptionConfig { topic: "flaky" })?
+        let topic = client.publisher("flaky")
+        let ids: Vec<str> = []
+        for i in 0..5 { ids.push(topic.publish(pubsub.text_message("$i"))?) }
+        let messages: Vec<pubsub.Message> = []
+        for i in 5..20 { messages.push(pubsub.text_message("$i")) }
+        for id in topic.publish_all(messages.view_of())? { ids.push(id.clone()) }
+        let seen: Vec<str> = []
+        let sub = client.subscriber("flaky")
+        sub.receive_settings.stop_when_idle_ms = 3_000
+        sub.receive { m =>
+            m.ack()
+            if !seen.contains(m.id) { seen.push(m.id.clone()) }
+            true
+        }?
+        seen.sort()
+        ids.sort()
+        assert seen == ids
+        // Every acknowledgement got through in the end.
+        let extra: u64 = 0
+        sub.receive { m => extra += 1; true }?
+        assert extra == 0
+    }
+}
+
+test "Pub/Sub keeps the order of messages with the same key" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        client.create_topic("order")?
+        client.create_subscription("order", pubsub.SubscriptionConfig { topic: "order", enable_message_ordering: true })?
+        let messages: Vec<pubsub.Message> = []
+        for i in 0..20 { messages.push(pubsub.Message { data: std.bytes.of_str("$i"), ordering_key: if i % 2 == 0 { "even" } else { "odd" } }) }
+        client.publisher("order").publish_all(messages.view_of())?
+        let even: Vec<str> = []
+        let odd: Vec<str> = []
+        let sub = client.subscriber("order")
+        sub.receive { m =>
+            m.ack()
+            if m.ordering_key == "even" { even.push(m.text() ?? "?") } else { odd.push(m.text() ?? "?") }
+            even.len() + odd.len() < 20
+        }?
+        assert even == ["0", "2", "4", "6", "8", "10", "12", "14", "16", "18"]
+        assert odd == ["1", "3", "5", "7", "9", "11", "13", "15", "17", "19"]
+
+        // Refusing one brings back those after it, in order.
+        client.publisher("order").publish_all(messages.view_of()[0..10])?
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let log: Vec<str> = []
+        sub.receive_settings.stop_when_idle_ms = 2_000
+        sub.receive { m =>
+            if m.ordering_key == "odd" { m.ack(); return true }
+            let text: str = m.text() ?? "?"
+            let refuse: bool = text == "2" && !log.contains("no 2")
+            if refuse { m.nack(); log.push("no 2") } else { m.ack(); log.push(text) }
+            true
+        }?
+        let last: Vec<str> = log[log.len() - 4..log.len()].to_vec()
+        assert log[0] == "0" && log[1] == "no 2" && last == ["2", "4", "6", "8"]
+    }
+}
+
+test "Pub/Sub messages are not delivered again while they are being handled" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        client.create_topic("slow")?
+        client.create_subscription("slow", pubsub.SubscriptionConfig { topic: "slow" })?
+        client.publisher("slow").publish_all([pubsub.text_message("a"), pubsub.text_message("b")])?
+        let seen: Vec<str> = []
+        let sub = client.subscriber("slow")
+        sub.receive_settings.ack_deadline_s = 10
+        sub.receive_settings.stop_when_idle_ms = 2_000
+        sub.receive { m =>
+            // Longer than the deadline.
+            if seen.len() == 0 { std.sys.Clock.sleep(std.time.seconds(13)) }
+            seen.push(m.text() ?? "?")
+            m.ack()
+            true
+        }?
+        seen.sort()
+        assert seen == ["a", "b"]
+    }
+}
+
+test "receiving from Pub/Sub stops when its task is cancelled" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_PUBSUB") else { return }
+        let client = pubsub_at(address)?
+        defer pubsub.Client.close(move client)
+        client.create_topic("cancel")?
+        client.create_subscription("cancel", pubsub.SubscriptionConfig { topic: "cancel" })?
+        let began: u64 = std.sys.Clock.now()
+        let stopped: bool = try {
+            with_timeout(std.time.seconds(1)) { client.subscriber("cancel").receive { m => true }? }
+            false
+        } catch { _ => true }
+        assert stopped && std.sys.Clock.now() - began < 5_000_000_000
+    }
+}

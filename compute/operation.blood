@@ -1,0 +1,71 @@
+/// Waiting for changes to finish.
+namespace compute
+
+/// A change Compute Engine is carrying out. Nearly everything that changes something returns one at
+/// once, before it is done. Call [[Operation.wait]] to wait, and to learn whether it worked.
+pub struct Operation {
+    priv client: view Client,
+    /// Such as `projects/P/zones/Z/operations/O`.
+    priv path: str,
+    priv name: str,
+    /// How it stood when it was started.
+    priv first: OperationJson,
+}
+
+@derive(std.Json)
+priv struct OperationJson {
+    name: str = "",
+    zone: str = "",
+    r#region: str = "",
+    selfLink: str = "",
+    status: str = "",
+    error: Option<OperationErrors> = .None,
+    httpErrorStatusCode: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct OperationErrors { errors: Vec<OperationError> = [] }
+
+@derive(std.Json)
+priv struct OperationError { code: str = "", message: str = "" }
+
+priv fn operation_from(c: Client, text: str) -> Operation from { c } fails { grpc.Status } {
+    let j: OperationJson = from_json<OperationJson>(text)?
+    if j.name.len() == 0 { fail bad_reply("an operation without a name") }
+    let scope: str = if j.zone.len() > 0 { "zones/${auth.internal.last_part(j.zone)}" } else if j.r#region.len() > 0 { "regions/${auth.internal.last_part(j.r#region)}" } else { "global" }
+    Operation { client: c, path: "projects/${c.project}/$scope/operations/${j.name}", name: j.name.clone(), first: j }
+}
+
+/// Whether it is done. Fails if it did.
+priv fn finished(j: OperationJson) -> bool fails { grpc.Status } {
+    if j.status != "DONE" { return false }
+    if j.error is .Some(e) && e.errors.len() > 0 { fail grpc.Status.new(operation_code(e.errors[0].code, j.httpErrorStatusCode), "${e.errors[0].code}: ${e.errors[0].message}") }
+    true
+}
+
+priv fn operation_code(code: str, http_status: i64) -> grpc.Code {
+    if code.contains("QUOTA") || code.contains("EXHAUSTED") || code.contains("STOCKOUT") { return .ResourceExhausted }
+    if code.contains("ALREADY_EXISTS") { return .AlreadyExists }
+    if code.contains("NOT_FOUND") { return .NotFound }
+    if code.contains("IN_USE") || code.contains("NOT_READY") { return .FailedPrecondition }
+    if code.contains("PERMISSION") { return .PermissionDenied }
+    if http_status > 0 && http_status < 600 { auth.internal.code_for(http_status.to_u16(), "") } else { .Unknown }
+}
+
+pub fn Operation.name(op: Operation) -> str { op.name.clone() }
+
+/// Asks whether it is done, without waiting. Fails if it did.
+pub fn Operation.poll(op: Operation) -> bool needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if finished(op.first)? { return true }
+    finished(from_json<OperationJson>(op.client.rest.call(.Get, op.path, "", true)?)?)?
+}
+
+/// Waits until it is done. Fails if it did, for example with `.ResourceExhausted` when the zone has
+/// no such machine left.
+pub fn Operation.wait(op: Operation) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(op.client.operation_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    while !op.poll()? {
+        if !backoff.pause(deadline) { fail grpc.Status.deadline_exceeded("operation ${op.name} is still running") }
+    }
+}

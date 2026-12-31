@@ -1,0 +1,35 @@
+/// Writes a few entries to the log `blood-example`, reads them back, and deletes the log.
+///
+/// Run it as `logging PROJECT`. There is no emulator. It uses the project you name. So few entries
+/// are free.
+namespace examples.logging
+
+@derive(std.Json)
+struct Order { id: i64, item: str }
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else {
+            std.sys.Stdio.eprintln("usage: logging PROJECT")
+            return 2
+        }
+        try {
+            let client = logging.Client.new(project)?
+            defer logging.Client.close(move client)
+            let logger = client.logger("blood-example", logging.LoggerConfig { labels: [("app", "example")] })
+            logger.log(logging.text_entry(.Info, "starting"))
+            logger.log(logging.json_entry(.Warning, std.json.encode(Order { id: 7, item: "tea" })))
+            client.flush()?
+
+            std.sys.Stdio.eprintln("written; Google needs a moment before they can be read")
+            std.sys.Clock.sleep(std.time.seconds(10))
+            let found = client.entries("logName=\"projects/$project/logs/blood-example\"")
+            while found.next()? is .Some(e) { std.sys.Stdio.eprintln("${e.severity}: ${e.payload}") }
+            client.delete_log("blood-example")?
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}

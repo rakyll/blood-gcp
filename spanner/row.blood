@@ -1,0 +1,111 @@
+/// Rows, and putting them back together from the pieces the server sends.
+namespace spanner
+
+/// One row of a result.
+@derive(std.Eq, std.Show)
+pub struct Row {
+    /// The columns' names. Those of a query may be empty or repeated.
+    pub names: Vec<str>,
+    pub values: Vec<Value>,
+}
+
+/// How many columns the row has.
+pub fn Row.size(r: Row) -> u64 { r.values.len() }
+
+/// The value of column `i`, counting from zero, as the type wanted, as in
+/// `let id: i64 = row.column(0)?`, or `row.column<Option<str>>(1)?` for one that may be `NULL`.
+pub fn Row.column<T: FromValue>(r: Row, i: u64) -> T fails { grpc.Status } {
+    if i >= r.values.len() { fail grpc.Status.out_of_range("there is no column $i; the row has ${r.values.len()}") }
+    try { T.from_value(r.values[i])? } catch { err => fail grpc.Status.new(err.code, "column $i (${r.names[i]}): ${err.message}") }
+}
+
+/// As [[Row.column]], by the column's name.
+pub fn Row.column_by_name<T: FromValue>(r: Row, name: str) -> T fails { grpc.Status } { r.column(r.column_index(name)?)? }
+
+/// Which column is called `name`. Fails if none is, or several are.
+pub fn Row.column_index(r: Row, name: str) -> u64 fails { grpc.Status } {
+    let found: Option<u64> = .None
+    for i in 0..r.names.len() {
+        if r.names[i] == name {
+            if found is .Some(_) { fail invalid("several columns are called \"$name\"") }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { fail grpc.Status.not_found("no column is called \"$name\"") }
+    i
+}
+
+/// Builds rows from a stream of messages, which may end anywhere, even within a value.
+priv struct Assembler {
+    fields: Vec<googleapis.spanner.v1.StructType_Field> = [],
+    /// The row in progress.
+    cells: Vec<googleapis.protobuf.Value> = [],
+    /// Whether more of the last cell is to come.
+    partial: bool = false,
+}
+
+/// Adds one message and returns the rows it completes.
+priv fn assemble(mut a: Assembler, set: googleapis.spanner.v1.PartialResultSet) -> Vec<Vec<googleapis.protobuf.Value>> fails { grpc.Status } {
+    if set.metadata is .Some(m) && m.row_type is .Some(t) { a.fields = t.fields.clone() }
+    let rows: Vec<Vec<googleapis.protobuf.Value>> = []
+    let n: u64 = set.values.len()
+    if n > 0 && a.fields.len() == 0 { fail bad_reply("values without columns") }
+    if n == 0 && set.chunked_value { fail bad_reply("a part of nothing") }
+    for i in 0..n {
+        if a.partial {
+            let before: googleapis.protobuf.Value = a.cells.pop() ?? googleapis.protobuf.Value {}
+            a.cells.push(merged(move before, set.values[i])?)
+        } else {
+            a.cells.push(set.values[i].clone())
+        }
+        a.partial = set.chunked_value && i + 1 == n
+        if !a.partial && a.cells.len() == a.fields.len() {
+            rows.push(std.mem.take(mut a.cells))
+        }
+    }
+    rows
+}
+
+/// Checks that the stream did not end within a row.
+priv fn assembled(a: Assembler) fails { grpc.Status } {
+    if a.partial || a.cells.len() > 0 { fail bad_reply("the results stop within a row") }
+}
+
+/// Joins two parts of a value. Strings end to end, and lists too, joining the parts of an
+/// element that was split between them.
+priv fn merged(move a: googleapis.protobuf.Value, b: googleapis.protobuf.Value) -> googleapis.protobuf.Value fails { grpc.Status } {
+    match (move a.kind, b.kind) {
+        (.Some(.StringValue(x)), .Some(.StringValue(y))) => {
+            let text: str = x
+            text.push(y)
+            pb_value(.StringValue(text))
+        },
+        (.Some(.ListValue(x)), .Some(.ListValue(y))) => {
+            let list = x
+            let from: u64 = 0
+            if list.values.len() > 0 && y.values.len() > 0 && splits(list.values[list.values.len() - 1], y.values[0]) {
+                let last: googleapis.protobuf.Value = list.values.pop() ?? googleapis.protobuf.Value {}
+                list.values.push(merged(move last, y.values[0])?)
+                from = 1
+            }
+            for i in from..y.values.len() { list.values.push(y.values[i].clone()) }
+            pb_value(.ListValue(list))
+        },
+        _ => fail bad_reply("parts that do not belong together"),
+    }
+}
+
+/// Whether a value like `a` can be continued by one like `b`.
+priv fn splits(a: googleapis.protobuf.Value, b: googleapis.protobuf.Value) -> bool {
+    (a.kind is .Some(.StringValue(_)) && b.kind is .Some(.StringValue(_))) || (a.kind is .Some(.ListValue(_)) && b.kind is .Some(.ListValue(_)))
+}
+
+priv fn row_from_proto(fields: [googleapis.spanner.v1.StructType_Field], cells: [googleapis.protobuf.Value]) -> Row fails { grpc.Status } {
+    let row = Row { names: [], values: [] }
+    for i in 0..fields.len() {
+        let .Some(t) = fields[i].r#type else { fail bad_reply("a column without a type") }
+        row.names.push(fields[i].name.clone())
+        row.values.push(value_from_proto(t, cells[i])?)
+    }
+    row
+}

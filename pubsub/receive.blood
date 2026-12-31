@@ -1,0 +1,349 @@
+/// Receiving.
+///
+/// Three tasks take part. The caller's own hands out messages, one after another. The reader takes
+/// them from Google as soon as they come, however long that takes. The keeper tells Google that
+/// those still waiting are not lost, and passes on what became of the others. The last two each
+/// have a connection of their own.
+namespace pubsub
+
+/// Ask the server for a sign of life this often.
+priv const PING_NS: u64 = 30_000_000_000
+/// Make a new stream when it takes longer than this to answer.
+priv const PONG_NS: u64 = 30_000_000_000
+/// How long the keeper gathers acknowledgements before sending them.
+priv const GATHER_NS: u64 = 50_000_000
+/// How often to look whether it is time to stop.
+priv const LOOK_NS: u64 = 100_000_000
+priv const MAX_ACK_IDS: u64 = 2_500
+/// Leave enough time for other messages when the server cannot be reached.
+priv const KEEPER_TIMEOUT_MS: u64 = 5_000
+
+/// Settings for [[Subscriber.receive]].
+@derive(std.Eq, std.Show)
+pub struct ReceiveSettings {
+    /// How many messages to have at once, waiting or being handled.
+    pub max_outstanding_messages: i64 = 1_000,
+    /// How many bytes of messages to have at once.
+    pub max_outstanding_bytes: i64 = 100_000_000,
+    /// Hold on to a message for at most this long. After that it is delivered again, perhaps to
+    /// another subscriber.
+    pub max_extension_ms: u64 = 3_600_000,
+    /// How soon, from 10 to 600 seconds, messages are delivered again if this program dies.
+    pub ack_deadline_s: i32 = 60,
+    /// Return once no message has come for this long. Zero to wait forever.
+    pub stop_when_idle_ms: u64 = 0,
+}
+
+/// Receives from one subscription.
+pub struct Subscriber {
+    pub receive_settings: ReceiveSettings = ReceiveSettings {},
+    priv client: view Client,
+    priv subscription: str,
+}
+
+/// `subscription` is a name such as `my-sub`, or `projects/P/subscriptions/S` for one in another
+/// project. Whether it exists shows on first use.
+pub fn Client.subscriber(c: Client, subscription: str) -> Subscriber from { c } {
+    Subscriber { client: c, subscription: subscription.clone() }
+}
+
+/// A message to handle. Call [[ReceivedMessage.ack]] when done.
+pub struct ReceivedMessage {
+    /// The ID Google gave it, the same each time it is delivered.
+    pub id: str,
+    pub data: Vec<u8>,
+    /// Sorted by key.
+    pub attributes: Vec<(str, str)>,
+    pub ordering_key: str,
+    pub publish_time: Option<std.time.Timestamp>,
+    /// How often it has been delivered, roughly. Only known if the subscription has a dead letter
+    /// policy; otherwise zero.
+    pub delivery_attempt: i32,
+    priv ack_id: str,
+    priv desk: view Desk,
+}
+
+/// What the three tasks share.
+priv struct Desk {
+    inbox: std.sync.Channel<Item>,
+    notes: std.sync.Channel<Note>,
+    order: std.sync.Mutex<Order>,
+    /// Why the reader or the keeper gave up.
+    failure: std.sync.Mutex<Option<grpc.Status>>,
+    stop: std.sync.Atomic<bool>,
+}
+
+/// The `number`th message to arrive.
+priv struct Item { number: u64, message: googleapis.pubsub.v1.ReceivedMessage }
+
+priv struct Order {
+    arrived: u64 = 0,
+    /// Ordering keys of refused messages, each with how many messages had arrived by then. Google
+    /// delivers later messages with that key again too, so those that are already here are skipped.
+    refused: Vec<(str, u64)> = [],
+}
+
+priv enum Note { Got(Vec<str>), Ack(str), Nack(str) }
+
+/// Tells Google the message was handled, so that it is not delivered again. This takes effect a
+/// moment later; if it does not arrive, or arrives too late, the message comes again.
+pub fn ReceivedMessage.ack(m: ReceivedMessage) { tell(m.desk, .Ack(m.ack_id.clone())) }
+
+/// Has Google deliver the message again, now or after the subscription's `retry` pause.
+pub fn ReceivedMessage.nack(m: ReceivedMessage) {
+    if m.ordering_key.len() > 0 {
+        m.desk.order.with { mut o =>
+            o.refused.retain({ r => r.0 != m.ordering_key })
+            o.refused.push((m.ordering_key.clone(), o.arrived))
+        }
+    }
+    tell(m.desk, .Nack(m.ack_id.clone()))
+}
+
+/// The data as text. Fails if it is not UTF-8.
+pub fn ReceivedMessage.text(m: ReceivedMessage) -> str fails { grpc.Status } {
+    try { std.text.from_utf8(m.data.clone())? } catch { _ => fail grpc.Status.failed_precondition("message ${m.id} is not text") }
+}
+
+/// Calls `f` with each message as it comes, one at a time, until `f` returns `false`. Messages
+/// `f` neither acknowledges nor refuses stay out until `receive` returns, or for
+/// `max_extension_ms`. Reconnects by itself; fails only for lasting reasons, such as a
+/// subscription that does not exist. Any message can come more than once.
+///
+/// To handle several messages at once, call `receive` from several tasks. Needs a provider that runs
+/// tasks at the same time, which `http.Client.Host` brings along.
+pub fn Subscriber.receive(s: Subscriber, f: (ReceivedMessage) -> bool from { f })
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let name: str = full_name(s.client, "subscriptions", s.subscription)?
+    let settings = s.receive_settings
+    if settings.ack_deadline_s < 10 || settings.ack_deadline_s > 600 { fail invalid("ack_deadline_s must be from 10 to 600") }
+    let dial = s.client.dial
+    let desk = Desk {
+        inbox: std.sync.Channel.unbounded<Item>(),
+        notes: std.sync.Channel.unbounded<Note>(),
+        order: std.sync.Mutex.new(Order {}),
+        failure: std.sync.Mutex.new(.None),
+        stop: std.sync.Atomic.new(false),
+    }
+    let cancelled: bool = scope {
+        let keeper = fork { keep(dial, name, settings, desk) }
+        let reader = fork { read(dial, name, settings, desk) }
+        hand_out(settings, desk, f)
+        let cancelled: bool = std.tasks.scope_token().is_cancelled()
+        desk.stop.store(true, .Release)
+        // Only once nothing more can arrive does the keeper know what to send back.
+        let _ = std.tasks.Task.join(move reader)
+        desk.notes.close()
+        let _ = std.tasks.Task.join(move keeper)
+        cancelled
+    }
+    let Desk { inbox, notes, order, failure, stop } = move desk
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move notes)
+    let _ = std.sync.Mutex.into_inner(move order)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    if std.sync.Mutex.into_inner(move failure) is .Some(err) { fail err.clone() }
+    if cancelled { fail grpc.Status.cancelled("receiving was cancelled") }
+}
+
+/// Calls `f` with each message in the inbox, until there is a reason to stop.
+priv fn hand_out(settings: ReceiveSettings, desk: Desk, f: (ReceivedMessage) -> bool from { f }) needs { std.tasks.Tasks, std.sys.Clock } {
+    let idle_ns: u64 = if settings.stop_when_idle_ms == 0 { std.u64.MAX } else { settings.stop_when_idle_ms * 1_000_000 }
+    loop {
+        let item: Item = match desk.inbox.recv_timeout(idle_ns) { .Ok(x) => x, .Err(_) => return }
+        // The keeper may have given up.
+        let failed: bool = desk.failure.with { mut x => x is .Some(_) }
+        if failed { return }
+        let m = item.message
+        let found: Option<googleapis.pubsub.v1.PubsubMessage> = m.message.clone()
+        let .Some(pb) = found else { continue }
+        let skip: bool = desk.order.with { mut o => refused_since(o, pb.ordering_key, item.number) }
+        if skip {
+            tell(desk, .Nack(m.ack_id.clone()))
+            continue
+        }
+        let attributes: Vec<(str, str)> = []
+        for a in pb.attributes { attributes.push((a.key.clone(), a.value.clone())) }
+        attributes.sort()
+        let more: bool = f(ReceivedMessage {
+            id: pb.message_id.clone(),
+            data: pb.data.clone(),
+            attributes,
+            ordering_key: pb.ordering_key.clone(),
+            publish_time: time_from_proto(pb.publish_time),
+            delivery_attempt: m.delivery_attempt,
+            ack_id: m.ack_id.clone(),
+            desk,
+        })
+        if !more { return }
+    }
+}
+
+/// Whether message `number` was already here when an earlier one with this key was refused.
+priv fn refused_since(o: Order, key: str, number: u64) -> bool {
+    if key.len() == 0 { return false }
+    for r in o.refused { if r.0 == key { return number <= r.1 } }
+    false
+}
+
+priv fn tell(desk: Desk, move note: Note) { let _ = desk.notes.try_send(move note) }
+
+priv fn give_up(desk: Desk, err: grpc.Status) {
+    desk.failure.with { mut x => x = .Some(err.clone()) }
+    // Wakes the task that hands out messages.
+    desk.inbox.close()
+}
+
+// ---- The reader --------------------------------------------------------------------------
+
+/// Fills the inbox until told to stop, opening streams as needed.
+priv fn read(dial: Dial, name: str, settings: ReceiveSettings, desk: Desk)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    let conn = connect(dial) catch { err => { give_up(desk, err); return } }
+    defer auth.internal.Conn.close(move conn)
+    let first = googleapis.pubsub.v1.StreamingPullRequest {
+        subscription: name.clone(),
+        stream_ack_deadline_seconds: settings.ack_deadline_s,
+        client_id: random_id(),
+        max_outstanding_messages: settings.max_outstanding_messages,
+        max_outstanding_bytes: settings.max_outstanding_bytes,
+        protocol_version: 1,
+    }
+    let backoff = auth.internal.Backoff.new()
+    while !desk.stop.load(.Acquire) {
+        let got: bool = false
+        try {
+            read_stream(mut conn, first, desk, mut got)?
+        } catch { err => if lasting_stream(err) { give_up(desk, err); return } }
+        if got { backoff = auth.internal.Backoff.new() }
+        if !desk.stop.load(.Acquire) { let _ = backoff.pause(std.u64.MAX) }
+    }
+}
+
+/// Reads one stream until it ends or it is time to stop. Sets `got` once messages come.
+priv fn read_stream(mut conn: auth.internal.Conn, first: googleapis.pubsub.v1.StreamingPullRequest, desk: Desk, mut got: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let stream = conn.start("${SUBSCRIBER}StreamingPull", call_options(routing("subscription", first.subscription), 0, false))?
+    defer conn.finish(stream)
+    conn.send(stream, first.encode().view_of(), false)?
+    let ping: Vec<u8> = googleapis.pubsub.v1.StreamingPullRequest {}.encode()
+    let next_ping: u64 = std.sys.Clock.now() + PING_NS
+    let unanswered: u64 = 0
+    while !desk.stop.load(.Acquire) {
+        let now: u64 = std.sys.Clock.now()
+        if now >= next_ping {
+            conn.send(stream, ping.view_of(), false)?
+            if unanswered == 0 { unanswered = now }
+            next_ping = now + PING_NS
+        }
+        match conn.recv_within(stream, now + LOOK_NS)? {
+            .End => return,
+            .Nothing => if unanswered > 0 && std.sys.Clock.now() - unanswered > PONG_NS { return },
+            .Message(bytes) => {
+                unanswered = 0
+                let reply = decoded(try googleapis.pubsub.v1.StreamingPullResponse.decode(bytes.view_of(), wire_limits()))?
+                if reply.received_messages.len() == 0 { continue }
+                got = true
+                let ids: Vec<str> = []
+                for m in reply.received_messages { ids.push(m.ack_id.clone()) }
+                tell(desk, .Got(ids))
+                for m in reply.received_messages {
+                    let number: u64 = desk.order.with { mut o => { o.arrived += 1; o.arrived } }
+                    let _ = desk.inbox.try_send(Item { number, message: m.clone() })
+                }
+            },
+        }
+    }
+}
+
+/// Whether opening the stream again would only fail the same way.
+priv fn lasting_stream(err: grpc.Status) -> bool {
+    match err.code { .Unavailable | .DeadlineExceeded | .Internal | .Aborted => false, _ => true }
+}
+
+priv fn random_id() -> str needs { std.sys.Random } {
+    try { std.enc.base64_str(std.sys.Random.bytes(16)?.view_of(), .UrlNoPad) } catch { _ => "" }
+}
+
+// ---- The keeper --------------------------------------------------------------------------
+
+priv struct Held { ack_id: str, until: u64 }
+
+/// Runs until the notes are closed, then sends back whatever is left.
+priv fn keep(dial: Dial, name: str, settings: ReceiveSettings, desk: Desk)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    let conn = connect(dial) catch { err => { give_up(desk, err); return } }
+    defer auth.internal.Conn.close(move conn)
+    let held: Vec<Held> = []
+    let acks: Vec<str> = []
+    let nacks: Vec<str> = []
+    let half: u64 = settings.ack_deadline_s.to_u64() * 500_000_000
+    let extend_at: u64 = std.sys.Clock.now() + half
+    let open: bool = true
+    while open {
+        let now: u64 = std.sys.Clock.now()
+        let waiting: bool = acks.len() + nacks.len() > 0
+        let until: u64 = if waiting { std.num.min<u64>(now + GATHER_NS, extend_at) } else { extend_at }
+        // Gather until there is a full request or the time is up.
+        loop {
+            let at: u64 = std.sys.Clock.now()
+            if at >= until || acks.len() + nacks.len() >= MAX_ACK_IDS { break }
+            match desk.notes.recv_timeout(until - at) {
+                .Ok(.Got(ids)) => {
+                    let limit: u64 = std.sys.Clock.now() + settings.max_extension_ms * 1_000_000
+                    for id in ids { held.push(Held { ack_id: id.clone(), until: limit }) }
+                },
+                .Ok(.Ack(id)) => {
+                    held.retain({ h => h.ack_id != id })
+                    acks.push(id)
+                    until = std.num.min<u64>(until, std.sys.Clock.now() + GATHER_NS)
+                },
+                .Ok(.Nack(id)) => {
+                    held.retain({ h => h.ack_id != id })
+                    nacks.push(id)
+                    until = std.num.min<u64>(until, std.sys.Clock.now() + GATHER_NS)
+                },
+                .Err(.Timeout) => break,
+                .Err(.Closed) => { open = false; break },
+            }
+        }
+        if !open { for h in held { nacks.push(h.ack_id.clone()) } }
+        settle(mut conn, name, "Acknowledge", mut acks, 0, desk)
+        settle(mut conn, name, "ModifyAckDeadline", mut nacks, 0, desk)
+        let later: u64 = std.sys.Clock.now()
+        if open && later >= extend_at {
+            held.retain({ h => h.until > later })
+            let ids: Vec<str> = []
+            for h in held { ids.push(h.ack_id.clone()) }
+            settle(mut conn, name, "ModifyAckDeadline", mut ids, settings.ack_deadline_s, desk)
+            extend_at = later + half
+        }
+    }
+}
+
+/// Sends `ids`, leaving behind those to try again.
+priv fn settle(mut conn: auth.internal.Conn, name: str, method: str, mut ids: Vec<str>, seconds: i32, desk: Desk)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto } {
+    let all: Vec<str> = std.mem.take(mut ids)
+    let at: u64 = 0
+    while at < all.len() {
+        let end: u64 = std.num.min<u64>(at + MAX_ACK_IDS, all.len())
+        let some: Vec<str> = all[at..end].to_vec()
+        at = end
+        let request: Vec<u8> = if method == "Acknowledge" {
+            googleapis.pubsub.v1.AcknowledgeRequest { subscription: name.clone(), ack_ids: some.clone() }.encode()
+        } else {
+            googleapis.pubsub.v1.ModifyAckDeadlineRequest { subscription: name.clone(), ack_ids: some.clone(), ack_deadline_seconds: seconds }.encode()
+        }
+        try {
+            let _ = conn.unary("$SUBSCRIBER$method", request.view_of(), call_options(routing("subscription", name), KEEPER_TIMEOUT_MS, true))?
+        } catch { err => match err.code {
+            .Unavailable | .DeadlineExceeded | .Internal | .Aborted | .ResourceExhausted => for id in some { ids.push(id.clone()) },
+            // It was too late for some of them, which Google delivers again.
+            .InvalidArgument | .FailedPrecondition => (),
+            _ => give_up(desk, err),
+        } }
+    }
+}

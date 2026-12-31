@@ -1,0 +1,107 @@
+/// Publishing.
+namespace pubsub
+
+/// Google's limits on one request, less some room for the parts around the messages.
+priv const MAX_BATCH_MESSAGES: u64 = 1_000
+priv const MAX_BATCH_BYTES: u64 = 9_000_000
+
+/// A message to publish. It needs data or at least one attribute.
+@derive(std.Eq, std.Show)
+pub struct Message {
+    /// At most 10 MB.
+    pub data: Vec<u8> = [],
+    pub attributes: Vec<(str, str)> = [],
+    /// Subscriptions with `enable_message_ordering` deliver messages with the same key in the
+    /// order they were published.
+    pub ordering_key: str = "",
+}
+
+/// A message holding `text`.
+pub fn text_message(text: str) -> Message { Message { data: std.bytes.of_str(text) } }
+
+/// Publishes to one topic.
+pub struct Publisher { priv client: view Client, priv topic: str }
+
+/// `topic` is a name such as `my-topic`, or `projects/P/topics/T` for one in another project.
+/// Whether it exists shows on first use.
+pub fn Client.publisher(c: Client, topic: str) -> Publisher from { c } { Publisher { client: c, topic: topic.clone() } }
+
+/// Publishes a message, waits until Google has stored it, and returns the ID Google gave it.
+/// After a temporary error it is sent again, which can publish it twice.
+pub fn Publisher.publish(p: Publisher, message: Message) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let ids = p.publish_all([message.clone()])?
+    ids[0].clone()
+}
+
+/// Publishes many messages in as few requests as possible, in order, and returns their IDs. Much
+/// faster than one at a time. If it fails, the messages before some point have been published.
+pub fn Publisher.publish_all(p: Publisher, messages: [Message]) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let topic: str = full_name(p.client, "topics", p.topic)?
+    let all: Vec<googleapis.pubsub.v1.PubsubMessage> = []
+    let sizes: Vec<u64> = []
+    for m in messages {
+        if m.data.len() == 0 && m.attributes.len() == 0 { fail invalid("a message needs data or an attribute") }
+        let pb = googleapis.pubsub.v1.PubsubMessage { data: m.data.clone(), ordering_key: m.ordering_key.clone() }
+        for a in m.attributes { pb.attributes.push(googleapis.pubsub.v1.PubsubMessage_AttributesEntry { key: a.0.clone(), value: a.1.clone() }) }
+        sizes.push(googleapis.pubsub.v1.PubsubMessage.encoded_len(pb) + 8)
+        all.push(pb)
+    }
+    let ids: Vec<str> = []
+    let at: u64 = 0
+    for end in batch_ends(sizes.view_of()) {
+        let batch = googleapis.pubsub.v1.PublishRequest { topic: topic.clone(), messages: all[at..end].to_vec() }
+        send_batch(p.client, batch, mut ids)?
+        at = end
+    }
+    ids
+}
+
+/// Where each request ends, given the size of every message.
+priv fn batch_ends(sizes: [u64]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let from: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..sizes.len() {
+        if i > from && (i - from >= MAX_BATCH_MESSAGES || bytes + sizes[i] > MAX_BATCH_BYTES) {
+            ends.push(i)
+            from = i
+            bytes = 0
+        }
+        bytes += sizes[i]
+    }
+    if sizes.len() > 0 { ends.push(sizes.len()) }
+    ends
+}
+
+test "requests stay within Google's limits" {
+    assert batch_ends([]).len() == 0
+    assert batch_ends([5]) == [1]
+    // A message too large for any request goes alone, for Google to refuse.
+    assert batch_ends([4_000_000, 4_000_000, 4_000_000, 20_000_000, 1]) == [2, 3, 4, 5]
+    let small: Vec<u64> = []
+    for _ in 0..2_500 { small.push(10) }
+    assert batch_ends(small.view_of()) == [1_000, 2_000, 2_500]
+}
+
+priv fn send_batch(c: Client, batch: googleapis.pubsub.v1.PublishRequest, mut ids: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let request: Vec<u8> = batch.encode()
+    let deadline: u64 = auth.internal.deadline_after(c.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    let bytes: Vec<u8> = loop {
+        try {
+            break call(c, "${PUBLISHER}Publish", request.view_of(), routing("topic", batch.topic), true)?
+        } catch { err => {
+            let again: bool = err.code is .Aborted || err.code is .Internal || err.code is .ResourceExhausted
+            if !again || !backoff.pause(deadline) { fail err }
+        } }
+    }
+    let reply = decoded(try googleapis.pubsub.v1.PublishResponse.decode(bytes.view_of(), wire_limits()))?
+    if reply.message_ids.len() != batch.messages.len() { fail bad_reply("${reply.message_ids.len()} IDs for ${batch.messages.len()} messages") }
+    for id in reply.message_ids { ids.push(id.clone()) }
+}

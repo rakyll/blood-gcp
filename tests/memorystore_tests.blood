@@ -1,0 +1,119 @@
+/// The Memorystore client against an imitation of Google's service, described in the Memorystore test
+/// server's `main.go`, since Google has no emulator for it. Run with `./test.sh`, which starts it;
+/// without it these tests are skipped.
+namespace gcp_tests
+
+priv fn memorystore_at(address: str) -> memorystore.Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    memorystore.Client.new("p", memorystore.ClientConfig { credentials: .Some(auth.Credentials.anonymous()), endpoint: .Some("http://$address") })?
+}
+
+test "a Valkey instance comes back as it was asked for" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_MEMORYSTORE") else { return }
+        let client = memorystore_at(address)?
+        defer memorystore.Client.close(move client)
+        let valkeys = client.instances("europe-west1")
+        let start = std.time.parse_rfc3339("2030-01-02T03:04:05Z")?
+        let want = memorystore.Instance {
+            name: "full", labels: [("a", "1"), ("b", "2")], shard_count: 3, replica_count: 2, node_type: .Highmem2xlarge, engine_version: "VALKEY_9_0", engine_configs: [("maxmemory-policy", "allkeys-lru"), ("timeout", "5")],
+            mode: .Cluster, authorization_mode: .Iam, transit_encryption: true, persistence: .Snapshots(.SixHours, .Some(start)), network: "net", zone: "europe-west1-b", deletion_protection: true,
+            automated_backup: .Some(memorystore.AutomatedBackup { start_hour: 3, retention: std.time.seconds(172_800) }), maintenance_window: .Some(memorystore.MaintenanceWindow { day: .Sunday, start_hour: 0 }),
+        }
+        let op = valkeys.create(want)?
+        assert op.name().starts_with("projects/p/locations/europe-west1/operations/") && valkeys.get("full")?.state is .Creating && valkeys.get("full")?.endpoints.len() == 0
+        op.wait()?
+        assert op.poll()? && client.operation(op.name()).poll()?
+        let got = valkeys.get("full")?
+        assert got.state is .Active && got.location == "europe-west1" && got.uid.len() > 0 && got.node_size_gb == 12.5 && got.created == .Some(std.time.parse_rfc3339("2024-01-02T03:04:05.678Z")?) && got.updated is .Some(_) && got.backup_collection == ""
+        assert got.endpoints == [memorystore.Endpoint { address: "10.0.0.5", port: 6379, kind: .Discovery }, memorystore.Endpoint { address: "10.0.0.6" }]
+        assert valkeys.certificate_authority("full")? == ["PEM 1", "PEM 2", "PEM 3"]
+        want.network = "projects/p/global/networks/net"
+        assert want == memorystore.Instance { uid: "", location: "", state: .Unknown, endpoints: [], node_size_gb: 0.0, created: .None, updated: .None, ..got.clone() }
+        assert code_of(try valkeys.create(memorystore.Instance { name: "full" })) is .Some(.AlreadyExists) && code_of(try valkeys.delete("full")) is .Some(.FailedPrecondition)
+        valkeys.update("full", memorystore.InstanceToUpdate { deletion_protection: .Some(false) })?.wait()?
+        valkeys.delete("full")?.wait()?
+        assert code_of(try valkeys.get("full")) is .Some(.NotFound)
+    }
+}
+
+test "a Valkey instance can be changed" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_MEMORYSTORE") else { return }
+        let client = memorystore_at(address)?
+        defer memorystore.Client.close(move client)
+        let valkeys = client.instances("europe-west2")
+        valkeys.create(memorystore.Instance { name: "change" })?.wait()?
+        let made = valkeys.get("change")?
+        assert made.mode is .Cluster && made.shard_count == 1 && made.replica_count == 0 && made.node_type is .HighmemMedium && made.engine_version == "VALKEY_8_0" && made.persistence is .Disabled && made.authorization_mode is .Disabled
+        assert !made.transit_encryption && made.zone == "" && !made.deletion_protection && made.automated_backup is .None && made.maintenance_window is .None && made.network == "projects/p/global/networks/default"
+        assert valkeys.certificate_authority("change")?.len() == 0
+        let backup = memorystore.AutomatedBackup { start_hour: 23 }
+        let window = memorystore.MaintenanceWindow { day: .Monday, start_hour: 4 }
+        valkeys.update("change", memorystore.InstanceToUpdate {
+            labels: .Some([("l", "1")]), shard_count: .Some(4), replica_count: .Some(1), node_type: .Some(.HighmemXlarge), engine_version: .Some("VALKEY_9_0"), engine_configs: .Some([("k", "v")]),
+            persistence: .Some(.AppendOnly(.Always)), automated_backup: .Some(.Some(backup)), maintenance_window: .Some(.Some(window)),
+        })?.wait()?
+        let now = valkeys.get("change")?
+        assert now.labels == [("l", "1")] && now.shard_count == 4 && now.replica_count == 1 && now.node_type is .HighmemXlarge && now.engine_version == "VALKEY_9_0" && now.engine_configs == [("k", "v")]
+        assert now.persistence == .AppendOnly(.Always) && now.automated_backup == .Some(backup) && now.maintenance_window == .Some(window)
+        valkeys.update("change", memorystore.InstanceToUpdate { labels: .Some([]), replica_count: .Some(0), persistence: .Some(.Disabled), automated_backup: .Some(.None), maintenance_window: .Some(.None) })?.wait()?
+        let bare = valkeys.get("change")?
+        assert bare.labels.len() == 0 && bare.replica_count == 0 && bare.persistence is .Disabled && bare.automated_backup is .None && bare.maintenance_window is .None && bare.shard_count == 4 && bare.engine_configs == [("k", "v")]
+
+        for bad in [
+            (try valkeys.update("change", memorystore.InstanceToUpdate {})), (try valkeys.update("change", memorystore.InstanceToUpdate { shard_count: .Some(0) })), (try valkeys.update("change", memorystore.InstanceToUpdate { engine_version: .Some("VALKEY_7_2") })),
+            (try valkeys.update("change", memorystore.InstanceToUpdate { automated_backup: .Some(.Some(memorystore.AutomatedBackup { start_hour: 24 })) })),
+            (try valkeys.create(memorystore.Instance { name: "a/b" })), (try valkeys.create(memorystore.Instance { name: "none", network: "" })), (try client.instances("").create(memorystore.Instance { name: "none" })),
+            (try valkeys.create(memorystore.Instance { name: "shards", mode: .ClusterDisabled, shard_count: 2 })),
+        ] { assert bad is .Err(err) && err.code is .InvalidArgument }
+        let failed = valkeys.create(memorystore.Instance { name: "doomed" })?
+        match (try failed.wait()) { .Err(err) => assert err.code is .FailedPrecondition && err.message.contains("policy"), _ => assert false }
+        let stopped = valkeys.update("change", memorystore.InstanceToUpdate { shard_count: .Some(5) })?
+        stopped.cancel()?
+        assert code_of(try stopped.wait()) is .Some(.Cancelled) && valkeys.get("change")?.shard_count == 4
+    }
+}
+
+test "Valkey instances can be listed, backed up and restored" {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(address) = server("GCP_TEST_MEMORYSTORE") else { return }
+        let client = memorystore_at(address)?
+        defer memorystore.Client.close(move client)
+        let valkeys = client.instances("asia-east1")
+        let started: Vec<memorystore.Operation> = []
+        for i in 0..5 { started.push(valkeys.create(memorystore.Instance { name: "many-$i", mode: .ClusterDisabled, node_type: .SharedCoreNano })?) }
+        for op in started { op.wait()? }
+        let found = valkeys.list()?
+        assert found.instances.len() == 5 && found.unreachable.len() == 0 && found.instances[4].name == "many-4"
+        assert found.instances[0].endpoints == [memorystore.Endpoint { address: "10.0.0.5", port: 6379, kind: .Primary }, memorystore.Endpoint { address: "10.0.0.6", port: 6379, kind: .Reader }]
+        let all = client.instances("-").list()?
+        assert all.instances.len() >= 5 && all.unreachable == ["projects/p/locations/us-lost1"]
+
+        valkeys.backup("many-0", "first", .Some(std.time.seconds(86_400)))?.wait()?
+        valkeys.backup("many-0")?.wait()?
+        valkeys.backup("many-0", "third")?.wait()?
+        assert code_of(try valkeys.backup("many-0", "short", .Some(std.time.seconds(60)))) is .Some(.InvalidArgument)
+        let collection: str = valkeys.get("many-0")?.backup_collection
+        let backups = client.list_backups(collection)?
+        assert backups.len() == 3
+        let first = client.get_backup("$collection/backups/first")?
+        let made = std.time.parse_rfc3339("2024-01-02T03:04:05.678Z")?
+        assert first == memorystore.Backup {
+            name: "$collection/backups/first", instance: "projects/p/locations/asia-east1/instances/many-0", state: .Active, size_bytes: 5_000_000_000, engine_version: "VALKEY_8_0", node_type: .SharedCoreNano,
+            shard_count: 1, created: .Some(made), expires: .Some(std.time.parse_rfc3339("2024-01-03T03:04:05.678Z")?),
+        }
+        let collections = client.list_backup_collections("asia-east1")?.collections
+        assert collections == [memorystore.BackupCollection { name: collection.clone(), instance: first.instance.clone(), count: 3, size_bytes: 15_000_000_000, created: .Some(made), last_backup: .Some(made) }]
+        assert client.list_backup_collections()?.unreachable.len() == 1
+
+        client.export_backup(first.name, "my-bucket")?.wait()?
+        valkeys.create(memorystore.Instance { name: "restored", import_from: .Some(.Backup(first.name.clone())) })?.wait()?
+        assert valkeys.get("restored")?.import_from == .Some(.Backup(first.name.clone()))
+        valkeys.create(memorystore.Instance { name: "imported", import_from: .Some(.Gcs(["gs://my-bucket/a.rdb"])) })?.wait()?
+        assert valkeys.get("imported")?.import_from == .Some(.Gcs(["gs://my-bucket/a.rdb"]))
+        client.delete_backup(first.name)?.wait()?
+        assert code_of(try client.get_backup(first.name)) is .Some(.NotFound) && client.list_backups(collection)?.len() == 2
+        assert code_of(try client.get_backup("first")) is .Some(.InvalidArgument) && code_of(try client.list_backups("first")) is .Some(.InvalidArgument)
+    }
+}

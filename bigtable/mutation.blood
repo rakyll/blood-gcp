@@ -1,0 +1,130 @@
+/// Changes to rows.
+namespace bigtable
+
+/// Microseconds since 1 January 1970. Bigtable keeps only whole milliseconds.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub struct Timestamp { pub micros: i64 }
+
+/// Lets the server choose the time. A write that uses it is never sent twice, because each try
+/// would add another cell.
+pub const SERVER_TIME: Timestamp = Timestamp { micros: -1 }
+
+/// The current time on this machine.
+pub fn now() -> Timestamp needs { std.sys.Clock } { Timestamp { micros: std.sys.Clock.wall().ns / 1_000 } }
+
+priv fn whole_millis(t: Timestamp) -> i64 { if t.micros == -1 { -1 } else { t.micros - t.micros % 1_000 } }
+
+priv fn timestamp_range(start: Timestamp, end: Timestamp) -> googleapis.bigtable.v2.TimestampRange {
+    googleapis.bigtable.v2.TimestampRange { start_timestamp_micros: whole_millis(start), end_timestamp_micros: whole_millis(end) }
+}
+
+/// Changes to apply to one row, all or nothing.
+pub struct Mutation {
+    priv ops: Vec<googleapis.bigtable.v2.Mutation> = [],
+    priv cond: Option<Condition> = .None,
+}
+
+priv struct Condition {
+    predicate: googleapis.bigtable.v2.RowFilter,
+    yes: Vec<googleapis.bigtable.v2.Mutation>,
+    no: Vec<googleapis.bigtable.v2.Mutation>,
+}
+
+pub fn Mutation.new() -> Mutation { Mutation {} }
+
+/// Applies `yes` if `predicate` matches any cell in the row, and `no` otherwise. Neither may
+/// itself be conditional.
+pub fn Mutation.new_cond(move predicate: Filter, move yes: Option<Mutation>, move no: Option<Mutation>) -> Mutation fails { grpc.Status } {
+    Mutation { cond: .Some(Condition { predicate: predicate.pb, yes: branch(move yes)?, no: branch(move no)? }) }
+}
+
+priv fn branch(move m: Option<Mutation>) -> Vec<googleapis.bigtable.v2.Mutation> fails { grpc.Status } {
+    let .Some(inner) = move m else { return [] }
+    if inner.cond is .Some(_) { fail grpc.Status.invalid_argument("conditional mutations cannot be nested") }
+    inner.ops.clone()
+}
+
+priv fn Mutation.add(mut m: Mutation, move op: googleapis.bigtable.v2.Mutation_Mutation) {
+    m.ops.push(googleapis.bigtable.v2.Mutation { mutation: .Some(move op) })
+}
+
+/// Sets `family:column` to `value` at time `ts`, usually [[now]].
+pub fn Mutation.set(mut m: Mutation, family: str, column: [u8], ts: Timestamp, value: [u8]) {
+    m.add(.SetCell(googleapis.bigtable.v2.Mutation_SetCell {
+        family_name: family.clone(),
+        column_qualifier: column.to_vec(),
+        timestamp_micros: whole_millis(ts),
+        value: value.to_vec(),
+    }))
+}
+
+/// Deletes every cell in `family:column`.
+pub fn Mutation.delete_cells_in_column(mut m: Mutation, family: str, column: [u8]) {
+    m.add(.DeleteFromColumn(googleapis.bigtable.v2.Mutation_DeleteFromColumn {
+        family_name: family.clone(),
+        column_qualifier: column.to_vec(),
+    }))
+}
+
+/// Deletes the cells in `family:column` written from `start` up to but not including `end`. A
+/// zero `end` means no limit.
+pub fn Mutation.delete_timestamp_range(mut m: Mutation, family: str, column: [u8], start: Timestamp, end: Timestamp) {
+    m.add(.DeleteFromColumn(googleapis.bigtable.v2.Mutation_DeleteFromColumn {
+        family_name: family.clone(),
+        column_qualifier: column.to_vec(),
+        time_range: .Some(timestamp_range(start, end)),
+    }))
+}
+
+/// Deletes every cell in `family`.
+pub fn Mutation.delete_cells_in_family(mut m: Mutation, family: str) {
+    m.add(.DeleteFromFamily(googleapis.bigtable.v2.Mutation_DeleteFromFamily { family_name: family.clone() }))
+}
+
+/// Deletes the whole row.
+pub fn Mutation.delete_row(mut m: Mutation) { m.add(.DeleteFromRow(googleapis.bigtable.v2.Mutation_DeleteFromRow {})) }
+
+/// Adds `value` to a cell of a family that keeps running totals. Never sent twice.
+pub fn Mutation.add_int_to_cell(mut m: Mutation, family: str, column: [u8], ts: Timestamp, value: i64) {
+    m.add(.AddToCell(googleapis.bigtable.v2.Mutation_AddToCell {
+        family_name: family.clone(),
+        column_qualifier: .Some(googleapis.bigtable.v2.Value { kind: .Some(.RawValue(column.to_vec())) }),
+        timestamp: .Some(googleapis.bigtable.v2.Value { kind: .Some(.RawTimestampMicros(whole_millis(ts))) }),
+        input: .Some(googleapis.bigtable.v2.Value { kind: .Some(.IntValue(value)) }),
+    }))
+}
+
+/// Whether applying these changes twice does the same as applying them once.
+priv fn repeatable(ops: Vec<googleapis.bigtable.v2.Mutation>) -> bool {
+    for op in ops {
+        match op.mutation {
+            .Some(.SetCell(c)) => if c.timestamp_micros == -1 { return false },
+            .Some(.AddToCell(_)) | .Some(.MergeToCell(_)) => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Changes to one row that depend on its current values, applied atomically.
+pub struct ReadModifyWrite { priv rules: Vec<googleapis.bigtable.v2.ReadModifyWriteRule> = [] }
+
+pub fn ReadModifyWrite.new() -> ReadModifyWrite { ReadModifyWrite {} }
+
+/// Appends to the value in `family:column`; a missing value counts as empty.
+pub fn ReadModifyWrite.append_value(mut m: ReadModifyWrite, family: str, column: [u8], value: [u8]) {
+    m.rules.push(googleapis.bigtable.v2.ReadModifyWriteRule {
+        family_name: family.clone(),
+        column_qualifier: column.to_vec(),
+        rule: .Some(.AppendValue(value.to_vec())),
+    })
+}
+
+/// Adds to the 64-bit big-endian integer in `family:column`; a missing value counts as zero.
+pub fn ReadModifyWrite.increment(mut m: ReadModifyWrite, family: str, column: [u8], delta: i64) {
+    m.rules.push(googleapis.bigtable.v2.ReadModifyWriteRule {
+        family_name: family.clone(),
+        column_qualifier: column.to_vec(),
+        rule: .Some(.IncrementAmount(delta)),
+    })
+}

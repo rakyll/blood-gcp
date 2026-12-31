@@ -1,0 +1,37 @@
+/// Creates a topic and a subscription, publishes three messages, receives them, and deletes both.
+///
+/// Run it as `pubsub PROJECT`. To run it for free, start Google's emulator
+/// (https://cloud.google.com/pubsub/docs/emulator) and set `PUBSUB_EMULATOR_HOST` to its address.
+/// Otherwise it uses, and Google may charge a little for, the project you name.
+namespace examples.pubsub
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(project) = std.sys.Env.arg(0) else {
+            std.sys.Stdio.eprintln("usage: pubsub PROJECT")
+            return 2
+        }
+        try {
+            let client = pubsub.Client.new(project)?
+            defer pubsub.Client.close(move client)
+            client.create_topic("blood-example")?
+            defer { try { client.delete_topic("blood-example")? } catch { err => std.sys.Stdio.eprintln("could not delete the topic: ${err.message}") } }
+            client.create_subscription("blood-example", pubsub.SubscriptionConfig { topic: "blood-example" })?
+            defer { try { client.delete_subscription("blood-example")? } catch { err => std.sys.Stdio.eprintln("could not delete the subscription: ${err.message}") } }
+
+            client.publisher("blood-example").publish_all([pubsub.text_message("one"), pubsub.text_message("two"), pubsub.text_message("three")])?
+
+            let left: u64 = 3
+            client.subscriber("blood-example").receive { msg =>
+                std.sys.Stdio.eprintln("got ${msg.text() ?? "something else"}")
+                msg.ack()
+                left -= 1
+                left > 0
+            }?
+            0
+        } catch { err => {
+            std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+            1
+        } }
+    }
+}

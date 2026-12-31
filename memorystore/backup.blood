@@ -1,0 +1,137 @@
+/// Backups. They outlive their instance.
+namespace memorystore
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BackupState {
+    /// Something this client does not know.
+    Unknown,
+    Creating,
+    /// It can be used.
+    Active,
+    Deleting,
+    /// It cannot be used now.
+    Suspended,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Backup {
+    /// Such as `projects/P/locations/L/backupCollections/C/backups/B`. To restore it, create an
+    /// instance with it as `import_from`.
+    pub name: str = "",
+    /// The full name of the instance it is of.
+    pub instance: str = "",
+    pub state: BackupState = .Unknown,
+    /// Whether Google made it by itself, rather than [[Instances.backup]].
+    pub automated: bool = false,
+    pub size_bytes: i64 = 0,
+    pub engine_version: str = "",
+    pub node_type: NodeType = .Unspecified,
+    pub shard_count: i32 = 0,
+    pub replica_count: i32 = 0,
+    pub created: Option<std.time.Timestamp> = .None,
+    /// When Google deletes it.
+    pub expires: Option<std.time.Timestamp> = .None,
+}
+
+/// The backups of one instance.
+@derive(std.Eq, std.Show)
+pub struct BackupCollection {
+    /// Such as `projects/P/locations/L/backupCollections/C`, for [[Client.list_backups]].
+    pub name: str = "",
+    /// The full name of the instance.
+    pub instance: str = "",
+    pub count: i64 = 0,
+    pub size_bytes: i64 = 0,
+    pub created: Option<std.time.Timestamp> = .None,
+    pub last_backup: Option<std.time.Timestamp> = .None,
+}
+
+/// What [[Client.list_backup_collections]] found.
+@derive(std.Eq, std.Show)
+pub struct BackupCollectionList {
+    pub collections: Vec<BackupCollection> = [],
+    /// Locations that did not answer, so their collections are missing.
+    pub unreachable: Vec<str> = [],
+}
+
+/// The collections of `location`, or of everywhere if it is `-`, one for each instance that has or
+/// had backups.
+pub fn Client.list_backup_collections(c: Client, location: str = "-") -> BackupCollectionList
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let parent: str = location_path(c, location)?
+    let request = googleapis.cloud.memorystore.v1.ListBackupCollectionsRequest { parent: parent.clone() }
+    let out = BackupCollectionList {}
+    loop {
+        let bytes: Vec<u8> = call(c, "${SERVICE}ListBackupCollections", request.encode().view_of(), "parent", parent, true)?
+        let reply = decoded(try googleapis.cloud.memorystore.v1.ListBackupCollectionsResponse.decode(bytes.view_of(), wire_limits()))?
+        for x in reply.backup_collections {
+            out.collections.push(BackupCollection { name: x.name.clone(), instance: x.instance.clone(), count: x.total_backup_count, size_bytes: x.total_backup_size_bytes, created: time_from_proto(x.create_time), last_backup: time_from_proto(x.last_backup_time) })
+        }
+        for x in reply.unreachable { if !out.unreachable.contains(x) { out.unreachable.push(x.clone()) } }
+        if reply.next_page_token.len() == 0 { return out }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// The backups in `collection`, by its full name, which [[Instance]] has as `backup_collection`.
+pub fn Client.list_backups(c: Client, collection: str) -> Vec<Backup>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_path(collection, "backupCollections", 6)?
+    let request = googleapis.cloud.memorystore.v1.ListBackupsRequest { parent: collection.clone() }
+    let out: Vec<Backup> = []
+    loop {
+        let bytes: Vec<u8> = call(c, "${SERVICE}ListBackups", request.encode().view_of(), "parent", collection, true)?
+        let reply = decoded(try googleapis.cloud.memorystore.v1.ListBackupsResponse.decode(bytes.view_of(), wire_limits()))?
+        if reply.unreachable.len() > 0 { fail grpc.Status.unavailable("${reply.unreachable[0]} did not answer") }
+        for x in reply.backups { out.push(backup_from_proto(x)) }
+        if reply.next_page_token.len() == 0 { return out }
+        request.page_token = reply.next_page_token.clone()
+    }
+}
+
+/// `name` is the full name of a backup, here and below.
+pub fn Client.get_backup(c: Client, name: str) -> Backup
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_path(name, "backups", 8)?
+    let request = googleapis.cloud.memorystore.v1.GetBackupRequest { name: name.clone() }
+    let bytes: Vec<u8> = call(c, "${SERVICE}GetBackup", request.encode().view_of(), "name", name, true)?
+    backup_from_proto(decoded(try googleapis.cloud.memorystore.v1.Backup.decode(bytes.view_of(), wire_limits()))?)
+}
+
+/// Copies a backup to `bucket` in Cloud Storage, such as `my-bucket`.
+pub fn Client.export_backup(c: Client, name: str, bucket: str) -> Operation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_path(name, "backups", 8)?
+    auth.internal.check_name(bucket, "bucket")?
+    let request = googleapis.cloud.memorystore.v1.ExportBackupRequest { name: name.clone(), destination: .Some(.GcsBucket(bucket.clone())) }
+    change(c, "ExportBackup", request.encode().view_of(), "name", name, false)?
+}
+
+pub fn Client.delete_backup(c: Client, name: str) -> Operation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_path(name, "backups", 8)?
+    let request = googleapis.cloud.memorystore.v1.DeleteBackupRequest { name: name.clone(), request_id: request_id()? }
+    change(c, "DeleteBackup", request.encode().view_of(), "name", name)?
+}
+
+/// Catches short names, which Google answers with a confusing refusal.
+priv fn check_path(name: str, kind: str, length: u64) fails { grpc.Status } {
+    let parts = name.split("/")
+    if parts.len() != length || parts[0] != "projects" || parts[length - 2] != kind {
+        let like: str = "projects/P/locations/L/backupCollections/C"
+        fail invalid("\"$name\" is not a full name; it should look like ${if kind == "backups" { "$like/backups/B" } else { like }}")
+    }
+}
+
+priv fn backup_from_proto(pb: googleapis.cloud.memorystore.v1.Backup) -> Backup {
+    Backup {
+        name: pb.name.clone(), instance: pb.instance.clone(), automated: pb.backup_type is .Automated, size_bytes: pb.total_size_bytes, engine_version: pb.engine_version.clone(),
+        state: match pb.state { .Creating => .Creating, .Active => .Active, .Deleting => .Deleting, .Suspended => .Suspended, _ => .Unknown },
+        node_type: node_type_from_proto(pb.node_type), shard_count: pb.shard_count, replica_count: pb.replica_count, created: time_from_proto(pb.create_time), expires: time_from_proto(pb.expire_time),
+    }
+}

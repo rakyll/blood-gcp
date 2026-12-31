@@ -1,0 +1,117 @@
+/// Memorystore, for Valkey instances and their backups.
+///
+/// This manages the instances themselves. To read and write what one holds, connect a Valkey or Redis
+/// client to its `endpoints`.
+///
+/// Every error is a [[grpc.Status]].
+namespace memorystore
+
+priv const HOST: str = "memorystore.googleapis.com"
+priv const SERVICE: str = "/google.cloud.memorystore.v1.Memorystore/"
+priv const MAX_REPLY_BYTES: u64 = 16_777_216
+
+/// Settings for [[Client.new]].
+pub struct ClientConfig {
+    /// The auth to use; by default [[auth.Credentials.find_default]].
+    pub credentials: Option<auth.Credentials> = .None,
+    /// Another server to use. For a local test server, start it with `http://` and use
+    /// [[auth.Credentials.anonymous]]; nothing else is sent unencrypted.
+    pub endpoint: Option<str> = .None,
+    /// Time allowed for each request, retries included. Zero means no limit.
+    pub timeout_ms: u64 = 60_000,
+    /// Time allowed for [[Operation.wait]]. Creating an instance often takes ten minutes. When the time
+    /// is up the operation still goes on. Zero means no limit.
+    pub operation_timeout_ms: u64 = 3_600_000,
+}
+
+/// Works on one project. Close it with [[Client.close]].
+pub struct Client {
+    priv conn: std.sync.Mutex<auth.internal.Conn>,
+    priv project: str,
+    priv timeout_ms: u64,
+    priv operation_timeout_ms: u64,
+}
+
+/// A client for the project called `project`. Connects on first use.
+pub fn Client.new(project: str, move config: ClientConfig = ClientConfig {}) -> Client
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+    fails { grpc.Status } {
+    auth.internal.check_name(project, "project")?
+    let ClientConfig { credentials, endpoint, timeout_ms, operation_timeout_ms } = move config
+    let creds: auth.Credentials = match move credentials {
+        .Some(c) => c,
+        .None => try { auth.Credentials.find_default()? } catch { err => fail auth.internal.auth_status(err) },
+    }
+    let host: str = endpoint ?? HOST
+    let to = if host.starts_with("http://") { auth.internal.Endpoint.emulator(host["http://".len()..host.len()])? } else { auth.internal.Endpoint.google(host)? }
+    Client { conn: std.sync.Mutex.new(auth.internal.Conn.new(move to, move creds)?), project: project.clone(), timeout_ms, operation_timeout_ms }
+}
+
+/// Closes the connection. Operations it started go on.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { conn, .. } = move c
+    auth.internal.Conn.close(std.sync.Mutex.into_inner(move conn))
+}
+
+// ---- Calls -------------------------------------------------------------------------------
+
+priv fn location_path(c: Client, location: str) -> str fails { grpc.Status } {
+    auth.internal.check_name(location, "location")?
+    "projects/${c.project}/locations/$location"
+}
+
+priv fn call(c: Client, method: str, request: [u8], key: str, name: str, idempotent: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let params: str = "$key="
+    std.url.encode_form_bytes(mut params, name)
+    let options = auth.internal.CallOptions { timeout_ms: c.timeout_ms, idempotent, headers: [("x-goog-request-params", params)] }
+    c.conn.with { mut conn => conn.unary(method, request, options)? }
+}
+
+priv fn invalid(what: str) -> grpc.Status { grpc.Status.invalid_argument(what) }
+
+priv fn bad_reply(what: str) -> grpc.Status { grpc.Status.internal("the server sent an invalid reply: $what") }
+
+priv fn wire_limits() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REPLY_BYTES, max_fields: MAX_REPLY_BYTES, discard_unknown: true }
+}
+
+priv fn decoded<T>(move r: Result<T, proto.Error>) -> T fails { grpc.Status } {
+    match move r { .Ok(x) => x, .Err(e) => fail bad_reply("$e") }
+}
+
+/// Identifies a request, so that Memorystore recognises one it gets twice.
+priv fn request_id() -> str needs { std.sys.Random } fails { grpc.Status } {
+    try { "${std.Uuid.v4()?}" } catch { _ => fail grpc.Status.internal("this machine gives no random numbers") }
+}
+
+/// Google names things by path; this leaves only the end.
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn time_from_proto(t: Option<googleapis.protobuf.Timestamp>) -> Option<std.time.Timestamp> {
+    let .Some(x) = t else { return .None }
+    // Years outside 1677 to 2262 do not fit.
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Timestamp { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}
+
+priv fn time_to_proto(t: std.time.Timestamp) -> googleapis.protobuf.Timestamp {
+    let nanos: i64 = t.ns % 1_000_000_000
+    let seconds: i64 = t.ns / 1_000_000_000
+    if nanos < 0 { nanos += 1_000_000_000; seconds -= 1 }
+    googleapis.protobuf.Timestamp { seconds, nanos: nanos.to_i32() }
+}
+
+priv fn duration_to_proto(d: std.time.Duration) -> googleapis.protobuf.Duration {
+    googleapis.protobuf.Duration { seconds: d.ns / 1_000_000_000, nanos: (d.ns % 1_000_000_000).to_i32() }
+}
+
+priv fn duration_from_proto(d: Option<googleapis.protobuf.Duration>) -> Option<std.time.Duration> {
+    let .Some(x) = d else { return .None }
+    if x.seconds > 9_223_372_035 || x.seconds < -9_223_372_035 { return .None }
+    .Some(std.time.Duration { ns: x.seconds * 1_000_000_000 + x.nanos.to_i64() })
+}

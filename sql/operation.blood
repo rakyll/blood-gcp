@@ -1,0 +1,130 @@
+/// Waiting for changes to finish.
+namespace sql
+
+/// A change Cloud SQL is carrying out. Everything that changes something returns one at once,
+/// before it is done. Call [[Operation.wait]] to wait, and to learn whether it worked.
+pub struct Operation {
+    priv client: view Client,
+    priv name: str,
+    /// How it stood when it was started.
+    priv first: OperationJson,
+}
+
+/// What an operation does, and how far it is.
+@derive(std.Eq, std.Show)
+pub struct OperationInfo {
+    /// For [[Client.operation]].
+    pub name: str,
+    /// Such as `CREATE`, `UPDATE`, `BACKUP_VOLUME` or `CREATE_USER`.
+    pub type: str = "",
+    /// The instance it changes.
+    pub instance: str = "",
+    pub done: bool = false,
+    /// Why it failed, if it did.
+    pub error: str = "",
+    pub started: Option<std.time.Timestamp> = .None,
+    pub ended: Option<std.time.Timestamp> = .None,
+}
+
+@derive(std.Json)
+priv struct OperationJson {
+    name: str = "",
+    operationType: str = "",
+    targetId: str = "",
+    status: str = "",
+    error: Option<OperationErrors> = .None,
+    startTime: str = "",
+    endTime: str = "",
+}
+
+@derive(std.Json)
+priv struct OperationErrors { errors: Vec<OperationError> = [] }
+
+@derive(std.Json)
+priv struct OperationError { code: str = "", message: str = "" }
+
+@derive(std.Json)
+priv struct OperationList { items: Vec<OperationJson> = [] }
+
+priv fn operation_from(c: Client, text: str) -> Operation from { c } fails { grpc.Status } {
+    let j: OperationJson = from_json<OperationJson>(text)?
+    if j.name.len() == 0 { fail bad_reply("an operation without a name") }
+    Operation { client: c, name: j.name.clone(), first: j }
+}
+
+/// Why it failed, if it did.
+priv fn reason_of(j: OperationJson) -> str {
+    let e: OperationErrors = j.error ?? { return "" }
+    if e.errors.len() == 0 { return "" }
+    let first = e.errors[0].clone()
+    if first.message.len() == 0 { first.code.clone() } else { "${first.code}: ${first.message}" }
+}
+
+/// Whether it is done. Fails if it did.
+priv fn finished(j: OperationJson) -> bool fails { grpc.Status } {
+    if j.status != "DONE" { return false }
+    if j.error is .Some(e) && e.errors.len() > 0 { fail grpc.Status.new(operation_code(e.errors[0].code), reason_of(j)) }
+    true
+}
+
+priv fn operation_code(code: str) -> grpc.Code {
+    let c: str = code.upper()
+    if c.contains("QUOTA") || c.contains("EXHAUSTED") || c.contains("STOCKOUT") { return .ResourceExhausted }
+    if c.contains("ALREADY_EXISTS") { return .AlreadyExists }
+    if c.contains("NOT_FOUND") || c.contains("DOES_NOT_EXIST") { return .NotFound }
+    if c.contains("PERMISSION") || c.contains("NOT_AUTHORIZED") { return .PermissionDenied }
+    if c.contains("CANCEL") { return .Cancelled }
+    if c.contains("INTERNAL") { return .Internal }
+    .Unknown
+}
+
+/// An operation started earlier, perhaps by another program, by its name.
+pub fn Client.operation(c: Client, name: str) -> Operation from { c } fails { grpc.Status } {
+    auth.internal.check_name(name, "operation")?
+    Operation { client: c, name: name.clone(), first: OperationJson {} }
+}
+
+/// What was done to `instance`, the newest first.
+pub fn Client.list_operations(c: Client, instance: str) -> Vec<OperationInfo> needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    auth.internal.check_name(instance, "instance")?
+    let out: Vec<OperationInfo> = []
+    for text in pages(c, "projects/${c.project}/operations", "", instance)? {
+        for j in from_json<OperationList>(text)?.items { out.push(info_from(j)) }
+    }
+    out
+}
+
+priv fn info_from(j: OperationJson) -> OperationInfo {
+    OperationInfo { name: j.name.clone(), type: j.operationType.clone(), instance: j.targetId.clone(), done: j.status == "DONE", error: reason_of(j), started: auth.internal.time_from(j.startTime), ended: auth.internal.time_from(j.endTime) }
+}
+
+/// For [[Client.operation]].
+pub fn Operation.name(op: Operation) -> str { op.name.clone() }
+
+/// What it does and how far it is. Does not fail if the operation did.
+pub fn Operation.info(op: Operation) -> OperationInfo needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } { info_from(look(op)?) }
+
+priv fn look(op: Operation) -> OperationJson needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    from_json<OperationJson>(read(op.client, "projects/${op.client.project}/operations/${op.name}")?)?
+}
+
+/// Asks whether it is done, without waiting. Fails if it did.
+pub fn Operation.poll(op: Operation) -> bool needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    if finished(op.first)? { return true }
+    finished(look(op)?)?
+}
+
+/// Waits until it is done. Fails if it did.
+pub fn Operation.wait(op: Operation) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let deadline: u64 = auth.internal.deadline_after(op.client.operation_timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    while !op.poll()? {
+        if !backoff.pause(deadline) { fail grpc.Status.deadline_exceeded("operation ${op.name} is still running") }
+    }
+}
+
+/// Asks for it to stop, which only imports and exports can. [[Operation.wait]] then tells how it
+/// ended.
+pub fn Operation.cancel(op: Operation) needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
+    let _ = op.client.rest.call(.Post, "projects/${op.client.project}/operations/${op.name}/cancel", "", true)?
+}

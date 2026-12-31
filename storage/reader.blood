@@ -1,0 +1,183 @@
+/// Reading an object's contents.
+namespace storage
+
+/// Reads an object piece by piece. Close it with [[Reader.close]].
+///
+/// Every piece is checked against Google's checksums. After a temporary error the reader carries
+/// on where it stopped, from the same version of the object.
+pub struct Reader {
+    /// The attributes of the object being read.
+    pub attrs: ObjectAttrs,
+    /// Where in the object this reader started.
+    pub start_offset: u64,
+    priv client: view Client,
+    priv request: googleapis.storage.v2.ReadObjectRequest,
+    priv stream: Option<auth.internal.Stream>,
+    /// Received with the attributes, and not yet read.
+    priv first: Option<Vec<u8>>,
+    priv done: u64,
+    priv left: u64,
+    /// The checksum so far, and what the whole object's should be when all of it is read.
+    priv sum: u32,
+    priv want_sum: Option<u32>,
+}
+
+/// Opens the whole object for reading.
+pub fn ObjectHandle.new_reader(o: ObjectHandle) -> Reader
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    o.new_range_reader(0, -1)?
+}
+
+/// Opens `length` bytes starting at `offset`, or fewer if the object ends first. A negative
+/// `length` means up to the end; with that, a negative `offset` counts back from the end.
+pub fn ObjectHandle.new_range_reader(o: ObjectHandle, offset: i64, length: i64) -> Reader
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    check_object(o)?
+    if offset < 0 && length >= 0 { fail invalid("a negative offset needs a negative length") }
+    let m = generation_conditions(o.conds)?
+    let r = Reader {
+        attrs: ObjectAttrs {},
+        start_offset: 0,
+        client: o.client,
+        request: googleapis.storage.v2.ReadObjectRequest {
+            bucket: bucket_path(o.bucket),
+            object: o.name.clone(),
+            generation: o.gen ?? 0,
+            read_offset: offset,
+            // To the server, no limit is zero. Reading nothing still has to find the object.
+            read_limit: if length < 0 { 0 } else if length == 0 { 1 } else { length },
+            if_generation_match: m.0,
+            if_generation_not_match: m.1,
+            if_metageneration_match: o.conds.metageneration_match,
+            if_metageneration_not_match: o.conds.metageneration_not_match,
+        },
+        stream: .None,
+        first: .None,
+        done: 0,
+        left: 0,
+        sum: 0,
+        want_sum: .None,
+    }
+    let deadline: u64 = auth.internal.deadline_after(o.client.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    loop {
+        try {
+            open_range(mut r, offset, length, deadline)?
+            break
+        } catch { err => {
+            r.close()
+            if !worth_retrying(err) || !backoff.pause(deadline) { fail err }
+        } }
+    }
+    r
+}
+
+/// Starts the first request and learns about the object from the first reply.
+priv fn open_range(mut r: Reader, offset: i64, length: i64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let .Some(reply) = receive(mut r, deadline)? else { fail bad_reply("no object") }
+    let .Some(pb) = reply.metadata else { fail bad_reply("no object") }
+    r.attrs = object_from_proto(pb)
+    let size: u64 = r.attrs.size
+    r.start_offset = if offset >= 0 { std.num.min<u64>(offset.to_u64(), size) } else {
+        let back: u64 = (-(offset + 1)).to_u64() + 1
+        if back > size { 0 } else { size - back }
+    }
+    r.left = size - r.start_offset
+    if length >= 0 { r.left = std.num.min<u64>(r.left, length.to_u64()) }
+    if r.left == size && reply.object_checksums is .Some(sums) { r.want_sum = sums.crc32c }
+    // Should the reader have to start again, it must not switch to a newer object.
+    r.request.generation = r.attrs.generation
+    if r.left == 0 {
+        r.close()
+        if size == 0 && r.want_sum is .Some(want) && want != 0 { fail wrong_sum() }
+        return
+    }
+    r.first = .Some(checked(reply)?)
+}
+
+/// The object's full length, whatever part of it is being read.
+pub fn Reader.size(r: Reader) -> u64 { r.attrs.size }
+
+/// How many bytes are still to be read.
+pub fn Reader.remain(r: Reader) -> u64 { r.left }
+
+/// The next piece, of a size the server chooses, up to 2 MiB. Returns `.None` at the end.
+pub fn Reader.read(mut r: Reader) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    if r.left == 0 { return .None }
+    let deadline: u64 = auth.internal.deadline_after(r.client.timeout_ms)
+    let backoff = auth.internal.Backoff.new()
+    let piece: Vec<u8> = []
+    if r.first is .Some(kept) { piece = kept.clone() }
+    r.first = .None
+    while piece.len() == 0 {
+        try {
+            let .Some(reply) = receive(mut r, deadline)? else { fail grpc.Status.unavailable("the server stopped before the end of the object") }
+            piece = checked(reply)?
+        } catch { err => {
+            r.close()
+            if !worth_retrying(err) || !backoff.pause(deadline) { fail err }
+        } }
+    }
+    if piece.len() > r.left { r.close(); fail bad_reply("more data than was asked for") }
+    r.sum = std.hash.crc32c_from(r.sum, piece.view_of())
+    // Checked before the last piece is handed over, so that a damaged object never looks complete.
+    if piece.len() == r.left && r.want_sum is .Some(want) && want != r.sum { r.close(); fail wrong_sum() }
+    r.done += piece.len()
+    r.left -= piece.len()
+    if r.left == 0 { r.close() }
+    .Some(piece)
+}
+
+/// Everything not yet read.
+pub fn Reader.read_all(mut r: Reader) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let out: Vec<u8> = Vec.with_capacity_u8(r.left)
+    while r.read()? is .Some(piece) { out.push_bytes(piece.view_of()) }
+    out
+}
+
+/// Stops reading. Safe to call twice.
+pub fn Reader.close(mut r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if r.stream is .Some(s) { r.client.conn.with { mut conn => conn.finish(s) } }
+    r.stream = .None
+}
+
+/// Waits for the server's next message, first asking for the rest of the range if need be.
+priv fn receive(mut r: Reader, deadline: u64) -> Option<googleapis.storage.v2.ReadObjectResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto }
+    fails { grpc.Status } {
+    let c = r.client
+    if r.stream is .None {
+        if r.done > 0 || r.left > 0 {
+            r.request.read_offset = (r.start_offset + r.done).to_i64()
+            r.request.read_limit = r.left.to_i64()
+        }
+        let _ = time_left(deadline)?
+        // The stream itself has no time limit, since the caller decides how fast to read.
+        let options = call_options(params_of(r.request), 0)
+        let request: Vec<u8> = r.request.encode()
+        r.stream = .Some(c.conn.with { mut conn => conn.server_stream("${SERVICE}ReadObject", request.view_of(), options)? })
+    }
+    let .Some(s) = r.stream else { return .None }
+    let bytes: Option<Vec<u8>> = c.conn.with { mut conn => conn.recv(s, deadline)? }
+    let .Some(b) = bytes else { return .None }
+    .Some(decoded(try googleapis.storage.v2.ReadObjectResponse.decode(b.view_of(), wire_limits()))?)
+}
+
+priv fn params_of(request: googleapis.storage.v2.ReadObjectRequest) -> str { routing("bucket", request.bucket) }
+
+/// The data in `reply`, once its checksum has been verified.
+priv fn checked(reply: googleapis.storage.v2.ReadObjectResponse) -> Vec<u8> fails { grpc.Status } {
+    let .Some(data) = reply.checksummed_data else { return [] }
+    if data.crc32c is .Some(want) && want != std.hash.crc32c(data.content.view_of()) { fail wrong_sum() }
+    data.content.clone()
+}
+
+priv fn wrong_sum() -> grpc.Status { grpc.Status.new(.DataLoss, "the data received does not match its checksum") }
