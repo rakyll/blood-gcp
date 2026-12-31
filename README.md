@@ -69,8 +69,7 @@ Besides `read_rows` and `apply` there are `read_row`, `apply_bulk`, `apply_read_
   change streams, and merging into aggregate cells.
 
 Reads resume where they stopped after a temporary error. Writes are repeated only when that is
-harmless, so not with `SERVER_TIME`, conditions or increments. If `BIGTABLE_EMULATOR_HOST` is set,
-clients use that emulator.
+harmless, so not with `SERVER_TIME`, conditions or increments.
 
 ## Cloud Storage
 
@@ -106,8 +105,7 @@ notes follow.
 Downloads resume where they stopped after a temporary error, and uploads larger than the writer's
 `chunk_size` (16 MiB) resend only what Google has not stored. Smaller uploads, updates and
 some deletes are repeated only with a condition that makes that safe, such as `does_not_exist` or
-`generation_match`. Checksums are verified both ways. If `STORAGE_EMULATOR_HOST_GRPC` is set, the
-client uses that emulator; the REST-only `STORAGE_EMULATOR_HOST` is ignored.
+`generation_match`. Checksums are verified both ways.
 
 ## Spanner
 
@@ -147,8 +145,7 @@ client.read_write_transaction { tx => try {
   and backups. Databases in the PostgreSQL dialect are untested.
 
 Reads and queries resume where they stopped after a temporary error. Calls are numbered so that
-Spanner never carries out a repeated update twice. If `SPANNER_EMULATOR_HOST` is set, clients use
-that emulator.
+Spanner never carries out a repeated update twice.
 
 ## BigQuery
 
@@ -180,10 +177,6 @@ and `delete` for datasets and tables. Some notes follow.
   carry an ID, by which BigQuery drops most of those it gets twice.
 - Not covered yet are loading from, exporting to and copying tables, the Storage Read and Write APIs,
   models, routines, and access control.
-
-If `BIGQUERY_EMULATOR_HOST` is set, clients use that emulator. That is plain HTTP, so replace
-`http.Client.Host` as [`bigquery.blood`](examples/bigquery.blood) does. Google has no emulator for
-BigQuery; the tests use an [unofficial one](https://github.com/goccy/bigquery-emulator).
 
 ## Compute Engine
 
@@ -217,8 +210,7 @@ suspended, given other labels, metadata, tags, disks and types, and read from by
   your own encryption keys, reservations, and IAM.
 
 Changes carry an ID, by which Google recognises one it gets twice, so everything is repeated after a
-temporary error. Google has no emulator for Compute Engine, so the tests use an imitation of it that
-checks requests against Google's API definitions.
+temporary error.
 
 ## Memorystore
 
@@ -249,7 +241,6 @@ an instance with `import_from`. Some notes follow.
   of their own, which are not covered.
 - Not covered yet are access control policies, tokens, replication between regions, migrations, and
   your own encryption keys.
-- Google has no emulator for Memorystore, so the tests use an imitation of it.
 
 ## Cloud SQL
 
@@ -285,8 +276,6 @@ deleted, copied with `clone_instance`, and moved to their second zone with `fail
 - This package only manages instances. To run queries, use a client for the database.
 - Not covered yet are certificates, private service connect, read pools, major version checks,
   migrations from elsewhere, query insights, and your own encryption keys.
-- Google has no emulator for Cloud SQL, so the tests use an imitation of it that checks requests
-  against Google's API definitions.
 
 ## Pub/Sub
 
@@ -315,8 +304,6 @@ notes follow.
   `receive_settings.stop_when_idle_ms` without messages. Otherwise it reconnects and goes on.
 - With exactly-once delivery, an acknowledgement that failed is not reported; the message comes again.
 - Not covered yet are schemas, snapshots, and subscriptions that write to BigQuery or Cloud Storage.
-
-If `PUBSUB_EMULATOR_HOST` is set, clients use that emulator.
 
 ## Cloud Logging
 
@@ -362,7 +349,7 @@ and delete them. An `Entry` can carry labels, a trace, an HTTP request and more.
   folders and organizations.
 
 Entries carry an ID, by which Google drops those it gets twice, so writing is repeated after a
-temporary error. Google has no emulator for Cloud Logging, so the tests use an imitation of it.
+temporary error.
 
 ## Secret Manager
 
@@ -386,7 +373,6 @@ destroying versions. Some notes follow.
 - Regional secrets need `endpoint` set to their region's server.
 - Adding a version is not repeated after a temporary error, since that could store it twice.
 - Not covered yet are IAM, rotation, and your own encryption keys.
-- Google has no emulator for Secret Manager, so the tests use an imitation of it.
 
 ## Auth
 
