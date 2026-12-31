@@ -6,7 +6,7 @@
 
 Google Cloud libraries for [Blood](https://github.com/anomalyco/blood).
 
-[Packages](#packages) · [Get started](#using-it-in-your-project) · [Auth](#auth) · [Examples](examples) · [Contributing](CONTRIBUTING.md)
+[Packages](#packages) · [Get started](#development) · [Auth](#auth) · [Examples](examples) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -390,7 +390,7 @@ not yet, and say so. To use the machine's own account, replace `http.Client.Host
 [`auth.blood`](examples/auth.blood) does. That kind of auth uses plain HTTP to a private
 address, which Blood's HTTP client refuses by default.
 
-## Using it in your project
+## Development
 
 Copy the dependencies from [`package.blood`](examples/package.blood), adding a source to
 those from this repository, and the `grants` from [`workspace.blood`](workspace.blood).
