@@ -6,7 +6,7 @@
 
 Google Cloud libraries for [Blood](https://github.com/anomalyco/blood).
 
-[Packages](#packages) · [Get started](#using-it-in-your-project) · [Auth](#auth) · [Examples](examples) · [Development](#development)
+[Packages](#packages) · [Get started](#using-it-in-your-project) · [Auth](#auth) · [Examples](examples) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -404,15 +404,6 @@ Dep { name: "bigtable", source: .Git { url: "https://github.com/rakyll/blood-gcp
 - Encryption and signing use AWS-LC through Blood's `tls.awslc` and `crypto.awslc`. Blood describes
   its own cryptography and TLS as unaudited and not for production.
 - Anything named `internal` is not for direct use and may change at any time.
-
-## Development
-
-```sh
-./test.sh                          # all tests; its first lines say what it needs
-blood run examples.auth.main       # checks this machine's credentials; free
-blood run gcp_tests.ping.main      # calls Google without auth; free
-tools/generate.sh                  # regenerates internal/googleapis
-```
 
 ## License
 
