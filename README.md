@@ -399,7 +399,7 @@ Copy the dependencies from [`package.blood`](examples/package.blood), adding a s
 those from this repository, and the `grants` from [`workspace.blood`](workspace.blood).
 
 ```blood
-Dep { name: "bigtable", source: .Git { url: "https://github.com/rakyll/google-cloud-blood.git", branch: "main", path: "bigtable" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "bigtable", source: .Git { url: "https://github.com/rakyll/blood-gcp.git", branch: "main", path: "bigtable" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 - Needs Blood 0.0.28. RSA signing arrived just after that release, so `crypto` and `crypto.awslc`
