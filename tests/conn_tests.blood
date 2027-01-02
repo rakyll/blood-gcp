@@ -34,7 +34,7 @@ test "the server sees the headers Google expects" {
         defer auth.internal.Conn.close(move c)
         let options = auth.internal.CallOptions { headers: [("x-goog-request-params", "name=a%2Fb")] }
         assert text(c.unary("/test.Test/Headers", "content-type user-agent x-goog-request-params authorization", options)?)
-            == "content-type=application/grpc\nuser-agent=blood-gcp/0.1.0\nx-goog-request-params=name=a%2Fb\nauthorization=\n"
+            == "content-type=application/grpc\nuser-agent=google-cloud-blood/0.1.0\nx-goog-request-params=name=a%2Fb\nauthorization=\n"
     }
 }
 

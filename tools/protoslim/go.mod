@@ -1,4 +1,4 @@
-module github.com/rakyll/blood-gcp/tools/protoslim
+module github.com/rakyll/google-cloud-blood/tools/protoslim
 
 go 1.27.5
 

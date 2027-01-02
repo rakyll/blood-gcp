@@ -6,7 +6,7 @@
 namespace auth.internal
 
 priv const CONTENT_TYPE: str = "application/grpc"
-priv const USER_AGENT: str = "blood-gcp/0.1.0"
+priv const USER_AGENT: str = "google-cloud-blood/0.1.0"
 /// `send` waits for the network once this much of a stream's data is still unsent.
 priv const SEND_HIGH_WATER: u64 = 4_194_304
 /// Check a connection that has been quiet this long before trusting it with a call.

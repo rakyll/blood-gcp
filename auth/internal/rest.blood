@@ -45,7 +45,7 @@ pub fn Rest.call(r: Rest, method: http.Method, path: str, body: str, repeatable:
 priv fn call_once(r: Rest, method: http.Method, url: str, body: str, repeatable: bool, deadline: u64, mut again: bool) -> str needs { std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } fails { grpc.Status } {
     let token: Option<str> = r.creds.with { mut creds => try { creds.bearer()? } catch { err => fail auth_status(err) } }
     let quota: Option<str> = r.creds.with { mut creds => creds.quota_project() }
-    let headers: Vec<(str, str)> = [("User-Agent", "blood-gcp/0.1.0"), ("Accept", "application/json")]
+    let headers: Vec<(str, str)> = [("User-Agent", "google-cloud-blood/0.1.0"), ("Accept", "application/json")]
     if quota is .Some(project) { headers.push(("X-Goog-User-Project", project.clone())) }
     let total_ms: u64 = 0
     if deadline != std.u64.MAX {

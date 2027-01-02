@@ -1,4 +1,4 @@
-module github.com/rakyll/blood-gcp/testserver
+module github.com/rakyll/google-cloud-blood/testserver
 
 go 1.27.5
 
